@@ -156,7 +156,7 @@ this: `addrof`+`V` are clean, but `hF+0x58` reads `0x1002f8fa2806f700` (garbage)
 **Blocker:** finding the real `m_clients` requires reading the CSSFontFace *after*
 `document.fonts.add()` — which crosses the GC that breaks the `OOB→C` alias. That
 needs a GC-stable read (the CSS oracle, tied to the CSSConnection apparatus) or the
-14.40 WebKit dump (private; no public answer to issue #2).
+14.40 WebKit dump (private; not public).
 
 ### Reusable (unchanged)
 
@@ -208,7 +208,7 @@ Straight port of MotoSquid's stage once [6] gives kernel R/W —
 2. Re-locate `CSSFontFace.m_clients` (diff across a real `load()`).
 3. Re-map `locate_stage` + `pack_callback_graph`, write stage buffer, fire
    `sizeAdjust`, and land the pivot → `getpid`.
-4. Watch issue #2 and the Jan-1 release for the 14.40 offsets/dump (shortcuts 1–3).
+4. Watch the Jan-1 release for the 14.40 offsets/dump (shortcuts 1–3).
 
 ---
 
