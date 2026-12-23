@@ -1,0 +1,45 @@
+# PS5 14.40 — userland primitive (ARW + forged native call + SROP + GOT map)
+
+Independently derived on retail PS5 firmware **26.08-14.40.00** (WebKit
+616.1.27.211.1, JIT off, XOM on). To our knowledge the **first 14.40 userland
+primitive made public** — no public 14.40 dump, gadget table, or offsets existed
+prior to this work.
+
+## Status
+
+| primitive | status |
+|---|---|
+| Heap leak + ARW + addrof (bug 267785 ported to 14.40) | ✅ console-verified |
+| Forged native call (`rdi = m_scope`, `rsi = cfr`, `rdx = exe`, `rax = jf`) | ✅ |
+| 14.40 GOT map (errno-anchored) | ✅ |
+| SROP via `setcontext(422)` (full register control + raw syscalls) | ✅ |
+| `longjmp → G1(setjmp+0x1b) → sleep` pivot | ✅ |
+| **`store_rax` (`mov [rdi],rax; ret`) — the last gadget** | ❌ blocked on a 14.40 `.text` dump |
+
+## Key facts (all measured on-console)
+
+- WebKit `.text` base `B = V − 0x3265B68` (`V` = CSSFontFace vtable, leaked live).
+- `wk_ret = B + 0x1c20` (14.00/14.10/14.23 was `0x1750` — 14.40 is a recompile).
+- `w18 = rd(NativeExecutable+0x18)` → RVA `0x2ad34e9`.
+- errno GOT at `module + 0x33523c0` (`module = V − 0x324db68`). The 14.10/14.23
+  slot `0x3352240` shifted `+0x180` on 14.40 (GOT moved with the recompile).
+- GOT map: `getpid i1`, `sleep i379`, `longjmp i635`, `setjmp i640` (indexed from errno).
+
+## The one blocker
+
+`store_rax` = `mov [rdi],rax; ret` (`48 89 07 c3`), the gadget that writes a
+syscall result (`rax`) back to a buffer. Known on 14.00/14.10 at `0x385af` and
+14.23 at `0x40585af`; on 14.40 the `.text` is recompiled and XOM, so the RVA is
+unknown and cannot be read from userland. We are brute-forcing it by execution
+at `B + 0x38A7F + D`. A 14.40 `libSceNKWebKit.sprx` `.text` dump would end this
+in one byte-scan.
+
+## Credits
+
+- 14.40 port + console verification: **Nerdykidtech**
+- Chain follow-up: **HandsomeHeise** (GitHub `HandsomeHeise` / Discord `herrheise`)
+- Bug 267785 source check: **Vicdara**
+
+## License
+
+See `LICENSE`.

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PS5 14.40 — jailbreak research</title>
+<style>
+  :root{--bg:#0b0f12;--card:#111820;--line:#22313d;--text:#c9d4de;--dim:#6b7c8a;--acc:#61d1ff;--hot:#ff6b6b;--ok:#5fd68a}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:15px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;padding:24px}
+  main{max-width:820px;margin:0 auto}
+  h1{font-size:20px;margin:0 0 4px;color:#fff;letter-spacing:.2px}
+  .sub{color:var(--dim);font-size:13px;margin:0 0 22px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px 18px;margin:16px 0}
+  .card h2{font-size:16px;margin:0 0 8px;color:#fff}
+  .tag{display:inline-block;font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid var(--line);margin-left:8px;vertical-align:middle}
+  .done{color:var(--ok);border-color:#1f4a2e}.wip{color:var(--acc);border-color:#22313d}.block{color:var(--hot);border-color:#4a2020}
+  p{margin:8px 0}
+  code{background:#0a1015;border:1px solid #1a2630;border-radius:4px;padding:1px 5px;font-size:13px}
+  .btn{display:block;text-decoration:none;margin-top:12px;padding:12px 14px;border-radius:8px;border:1px solid #2a4658;background:#0e1b26;color:var(--acc)}
+  .btn b{color:#fff;font-size:14px}
+  .btn span{display:block;color:var(--dim);font-size:12.5px;margin-top:3px}
+  .btn:hover{background:#122433}
+  details{margin-top:10px}
+  summary{cursor:pointer;color:var(--dim);font-size:13px;user-select:none}
+  summary:hover{color:var(--text)}
+  .small{font-size:12.5px;color:var(--dim)}
+  table{width:100%;border-collapse:collapse;margin:8px 0}
+  td{padding:5px 8px;border-bottom:1px solid var(--line);font-size:13px}
+  td:first-child{color:#fff;white-space:nowrap}
+  footer{color:var(--dim);font-size:12px;margin-top:26px}
+</style>
+</head>
+<body>
+<main>
+
+<h1>PS5 14.40 — jailbreak research</h1>
+<p class="sub">firmware 26.08-14.40.00 · WebKit 616.1.27.211.1 · JIT off · retail PS5 via User's Guide WebView</p>
+
+<div class="card">
+  <h2>Status</h2>
+  <table>
+    <tr><td>ARW + addrof</td><td>✅ <code>r64</code>/<code>w64</code> via bug 267785 (p1000)</td></tr>
+    <tr><td>RIP + controlled rdi</td><td>✅ <code>m_function</code> swap (p1006) · fake DOM/vtable (p1007)</td></tr>
+    <tr><td>libkernel base</td><td>✅ errno GOT low-14 <code>0x3890</code></td></tr>
+    <tr><td>WebKit gadget table</td><td>✅ derived on-console, no dump (p1082)</td></tr>
+    <tr><td>Callback (rdi = code buffer)</td><td>⏳ forge written; trigger not firing yet</td></tr>
+    <tr><td>Kernel primitive</td><td>❌ 14.00 flaw patched ≥14.20; private</td></tr>
+  </table>
+  <p class="small">Full write-ups: <code>README.md</code> · <code>ROADMAP.md</code> · <code>LEAK-TO-ARW.md</code> · <code>MODULE-AND-CONTROL.md</code></p>
+  <div class="card">
+    <h2>Next: find <code>store_rax</code> (the last gadget)</h2>
+    <p class="small"><code>store_rax = mov [rdi],rax; ret</code> is in the <b>stable</b> WTF/bmalloc gadget farm at <code>B + 0x38A7F + D</code>, <code>D &isin; [0, +0x500]</code> (B = V &minus; 0x3265B68). Earlier sweeps missed it only because they probed 4 of 16 byte-alignments. <b>D=0..25 confirmed garbage (OOM)</b> &mdash; resume at <code>s=26</code>. <b>rounds=2</b>.</p>
+    <a class="btn" href="probes/p1242.html?g=220&rounds=2&s=26"><b>&#9733; p1242 &mdash; store_rax BYTE sweep (resume D=26)</b>
+      <span>cand=B+0x38A7F+D at byte granularity (all 16 alignments). SR(ret) chains in-boot; OOM=garbage ends at the last <code>T</code>. Resume with <code>?s=&lt;last T +1&gt;</code>. HIT = <code>wrote&ne;0</code>.</span></a>
+    <a class="btn" href="probes/p1242.html?g=220&rounds=2&s=26">p1242 s=26 (resume from D=26)</a>
+  </div>
+
+  <div class="card">
+    <h2>Verify data (one clean boot)</h2>
+    <p class="small"><code>p1243</code> re-reads every anchor + the GOT map in <b>both</b> conventions (ours and ElNino's) and reports whether the slots match. Non-destructive — just reads and emits <code>V / ANCHOR / MODULE / ERRNO / GOT-O / GOT-E / CMP</code>, no hang/crash.</p>
+    <a class="btn" href="probes/p1243.html?g=220&rounds=2"><b>p1243 — verify anchors + GOT map</b>
+      <span>Reads V, wk_ret, w18, both errno slots (0x33523c0 / 0x3352240), and longjmp/setjmp/sleep/getpid in both conventions. Watch for <code>CMP …Same=</code>.</span></a>
+  </div>
+
+  <div class="card">
+    <h2>Fallback: hang-oracle for <code>pop_rax</code></h2>
+    <p class="small">If the byte sweep is noisy, find <code>pop_rax</code> (= <code>store_rax + 0x416F</code>) via the setcontext hang-oracle, then back-compute <code>store_rax</code>.</p>
+    <a class="btn" href="probes/p1233.html?g=220&rounds=1&d=0"><b>p1233 &mdash; setcontext HANG-oracle for pop_rax (<code>?d=</code>)</b>
+      <span>candidate = B+0x3c71e+d. HANG = pop gadget found; OOM = ret/garbage; no TEST = groom fail (re-run).</span></a>
+  </div>
+
+  <div class="card">
+    <h2>Secondary: K1 thunk (return-to-JS, no <code>store_rax</code> needed)</h2>
+    <p class="small">The working 14.20/14.23 chain captures the jmp_buf via the K1 CallableWrapper thunk (<code>call-[W+0x10]([W+8])</code>) then longjmps back. Direct call was inconsistent &mdash; the vtable layout may have shifted on Safari 17.</p>
+    <a class="btn" href="probes/p1241.html?g=220&rounds=1"><b>p1241 &mdash; dump CallableWrapper vtable (8 slots)</b>
+      <span>Reads ap = V&minus;0x103078 slots 0..7, marks .text slots, to find the true K1 thunk slot.</span></a>
+    <a class="btn" href="probes/p1237.html?g=220&rounds=1"><b>p1237 &mdash; read K1 thunk address from vtable</b>
+      <span>ap = V&minus;0x103078; slot2 = [ap+0x10] = K1 thunk.</span></a>
+  </div>
+
+<footer>Bug 323085 / fix 731652af · Bug 267785 / fix 00592216a6 · Credits: follow-up chain by <b>HandsomeHeise</b>
+(GitHub HandsomeHeise / Discord herrheise); original repo &amp; console verification by <b>Nerdykidtech</b>;
+bug 267785 source check by <b>Vicdara</b>.</footer>
+
+</main>
+</body>
+</html>
