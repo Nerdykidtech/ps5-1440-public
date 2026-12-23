@@ -28,6 +28,10 @@ prior to this work.
 
 ## Return-to-JS (verified — collaboration with albatrosify)
 
+Full return-to-JS executor verified on-console: `setjmp` capture at `module+0x1ABF68D` →
+`setcontext` raw `getpid` syscall (`syscall_entry = getpid+7`) → `ret` → back to JS (no OOM).
+`store_rax` is fully retired.
+
 `store_rax` may be avoidable entirely via a CSSFontFace-callback return-to-JS
 (setjmp capture → longjmp). Addresses reconciled with **albatrosify** on GitHub
 issue #421 and verified on-console:
