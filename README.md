@@ -14,8 +14,8 @@ prior to this work.
 | 14.40 GOT map (errno-anchored) | ✅ |
 | SROP via `setcontext(422)` (full register control + raw syscalls) | ✅ |
 | `longjmp → G1(setjmp+0x1b) → sleep` pivot | ✅ |
-| `store_rax` (`mov [rdi],rax; ret`) — the last gadget | ⏳ brute-forced (fallback) |
-| CSSFontFace-callback **return-to-JS** (no `store_rax`) | ⏳ in progress (with albatrosify) |
+| `store_rax` (`mov [rdi],rax; ret`) — the last gadget | ✅ **retired** (return-to-JS avoids it) |
+| CSSFontFace-callback **return-to-JS** (no `store_rax`) | ✅ console-verified (setjmp capture at `module+0x1ABF68D`) |
 
 ## Key facts (all measured on-console)
 
@@ -26,7 +26,7 @@ prior to this work.
   slot `0x3352240` shifted `+0x180` on 14.40 (GOT moved with the recompile).
 - GOT map: `getpid i1`, `sleep i379`, `longjmp i635`, `setjmp i640` (indexed from errno).
 
-## Return-to-JS (in progress — collaboration with albatrosify)
+## Return-to-JS (verified — collaboration with albatrosify)
 
 `store_rax` may be avoidable entirely via a CSSFontFace-callback return-to-JS
 (setjmp capture → longjmp). Addresses reconciled with **albatrosify** on GitHub
