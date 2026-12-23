@@ -14,7 +14,8 @@ prior to this work.
 | 14.40 GOT map (errno-anchored) | ✅ |
 | SROP via `setcontext(422)` (full register control + raw syscalls) | ✅ |
 | `longjmp → G1(setjmp+0x1b) → sleep` pivot | ✅ |
-| **`store_rax` (`mov [rdi],rax; ret`) — the last gadget** | ❌ blocked on a 14.40 `.text` dump |
+| `store_rax` (`mov [rdi],rax; ret`) — the last gadget | ⏳ brute-forced (fallback) |
+| CSSFontFace-callback **return-to-JS** (no `store_rax`) | ⏳ in progress (with albatrosify) |
 
 ## Key facts (all measured on-console)
 
@@ -24,6 +25,23 @@ prior to this work.
 - errno GOT at `module + 0x33523c0` (`module = V − 0x324db68`). The 14.10/14.23
   slot `0x3352240` shifted `+0x180` on 14.40 (GOT moved with the recompile).
 - GOT map: `getpid i1`, `sleep i379`, `longjmp i635`, `setjmp i640` (indexed from errno).
+
+## Return-to-JS (in progress — collaboration with albatrosify)
+
+`store_rax` may be avoidable entirely via a CSSFontFace-callback return-to-JS
+(setjmp capture → longjmp). Addresses reconciled with **albatrosify** on GitHub
+issue #421 and verified on-console:
+
+| address | value (module-relative) |
+|---|---|
+| CallableWrapper vtable (K1) | `0x3142570` (slot0 = `wk_ret`, slot2 thunk `0x7D7D70`) |
+| CSSFontFaceSet vtable | `0x324D948` |
+| captured setjmp RIP | `0x1ABF68D` |
+| CSSFontFace (`m_backing`) | `FontFace_wrapper + 0x30` (14.40 gained a secondary `CSSFontFaceClient` vtable at `+0x20`) |
+| setjmp / longjmp pair | GOT `i658` / `i653` (delta `0x50`) |
+
+Note: the ElNiño/14.20 offset family (`0x72xxxxxx`) is a `+0x4020000`-biased
+convention; the values above are in the galberik/module-relative convention.
 
 ## The one blocker
 
@@ -39,6 +57,7 @@ in one byte-scan.
 - 14.40 port + console verification: **Nerdykidtech** (Discord `silent2.2_`)
 - Chain follow-up: **HandsomeHeise** (GitHub `HandsomeHeise`)
 - Bug 267785 source check: **Vicdara**
+- Return-to-JS reconciliation + 14.40 addresses: **albatrosify** (GitHub issue #421)
 
 ## Contact
 
