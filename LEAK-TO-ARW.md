@@ -458,6 +458,5 @@ no dependencies on our host.
 
 ---
 
-*Console beacon excerpts above are from the 2026-12-21 session on a retail
-PS5 14.40 through the User's Guide WebView (host `10.10.10.234`, beacons
-`P929`, `P936`, `P939`).*
+*Console beacon excerpts above are from a 2026-12-21 session on a retail
+PS5 14.40 through the User's Guide WebView (beacons `P929`, `P936`, `P939`).*

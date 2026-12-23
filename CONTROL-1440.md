@@ -178,5 +178,4 @@ or **any confirmed 14.40 gadget address** (`pop rdi; ret`, `mov rsp,rdi; ret`, â
 With the `.text` we can (a) rebuild the gadget table, (b) rebuild the 14.20 SROP
 harness, (c) start the data-only kernel stages above.
 
-See [ASK-14.40.md](ASK-14.40.md) for a paste-ready message, and issue #2 / the
-new issue for the public thread.
+The one remaining ask is a confirmed 14.40 WebKit `.text` anchor (any gadget RVA).
