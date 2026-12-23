@@ -5,7 +5,7 @@ WebKit `616.1.27.211.1`, JIT/DFG/FTL off, through the User's Guide WebView
 (the same setup as p992/p994 in this repo).
 
 **Contact:** if you want to work on this together, message me on Discord:
-**`herrheise`**
+**`silent2.2_`** (or GitHub `Nerdykidtech`)
 
 > This is a follow-up to GUIDE.md / Bug 2 (`ErrorInstance::computeErrorInfo`
 > GC re-entrancy, WebKit bug 267785). The 48-bit deref is the start, not the

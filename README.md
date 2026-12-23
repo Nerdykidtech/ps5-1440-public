@@ -36,9 +36,13 @@ in one byte-scan.
 
 ## Credits
 
-- 14.40 port + console verification: **Nerdykidtech**
-- Chain follow-up: **HandsomeHeise** (GitHub `HandsomeHeise` / Discord `herrheise`)
+- 14.40 port + console verification: **Nerdykidtech** (Discord `silent2.2_`)
+- Chain follow-up: **HandsomeHeise** (GitHub `HandsomeHeise`)
 - Bug 267785 source check: **Vicdara**
+
+## Contact
+
+Discord **`silent2.2_`** or GitHub `Nerdykidtech`.
 
 ## License
 
